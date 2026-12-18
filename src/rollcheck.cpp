@@ -1449,6 +1449,10 @@ int runRollCheck(const QString &projectRoot, const QString &songLabel,
         fail("right-click did not open the note menu");
     } else {
         const QPoint aGlobal = roll->mapToGlobal(a.center);
+        // The popup opens at b, so a wide menu can cover a beside it in the
+        // same row: drop it just below a's row so the click lands outside it.
+        if (noteMenu->geometry().contains(aGlobal))
+            noteMenu->move(noteMenu->x(), aGlobal.y() + int(std::ceil(view.keyHeight())) + 1);
         sendMouse(noteMenu, QEvent::MouseButtonPress, noteMenu->mapFromGlobal(aGlobal),
                   Qt::RightButton, Qt::RightButton);
         sendMouse(noteMenu, QEvent::MouseButtonRelease, noteMenu->mapFromGlobal(aGlobal),

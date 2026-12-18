@@ -104,6 +104,10 @@ export function deactivate() {}
 | `save()` | same as `File → Save`. On a draft, this adds the song to the project. |
 | `loop()` | gets the loop region. `{start, end}` or `null` |
 | `timeSigs()` | gets the time signature events `[{tick, numerator, denominator}]` |
+| `markers()` | the marker strip's markers, sorted by tick: `[{tick, text, chord}]`. A marker's region runs to the next marker (or the song end). `chord` is `null` for a plain label ("Verse A"), or the label read as a chord (see [`porydaw.music`](#porydawmusic)), resolved in the key in force at the marker: a Roman numeral like `IV` is a chord only when the song has a key there |
+| `keys()` | the song's key changes, sorted by tick: `[{tick, tonic, tonicName, minor, sharps, name, scale}]`. `tonic` is a pitch class (0 = C … 11 = B), `sharps` the key signature (-7..7, flats negative), `name` like `"A minor"` or `"Bb major"`, `scale` the scale's seven pitch classes from the tonic up (the natural minor scale in a minor key) |
+| `keyAt(tick)` | the key in force at the tick (a `keys()` entry without its `tick`), or `null` before the first key or in a song with none |
+| `markerTickLimit` | the last tick a marker or key may sit at: the song end. One past it would make the built song longer |
 | `tracks()` | gets the current state of the tracks `[{index, name, chunk, channel, muted, soloed, voice}]`. `chunk` is the track's SMF chunk index. |
 | `notes({track?, from?, to?, selectedOnly?})` | gets a list of notes from the song. This is pretty flexible beacuse you get get the notes from a single or multiple tracks, optionally in a range, and optionally only the selected notes. `[{id, track, tick, key, len, vel}]`. `from`/`to` are ticks. |
 | `note(id)` | get a note by id. Returns `null` if not found. |
@@ -192,6 +196,11 @@ var ids = porydaw.edit.transaction("Insert chord", function () {
 | `setLoop(start, end)` | Sets the loop markers. (`null` means "remove the marker") |
 | `setTimeSig(tick, numerator, denominator)` | Sets the time signature at the given tick |
 | `deleteTimeSig(tick)` | Deletes the time signature at the given tick |
+| `setMarker(tick, text)` | Adds a marker, or renames the one at the tick (one marker per tick). `text` must be a string. Throws for text a marker can't have (empty, over 64 characters, not Latin-1, or one of the song build's loop commands `[` `]` `][` `:`) and for a new marker past `song.markerTickLimit` (a marker already there, from another program, can still be renamed). Returns whether anything changed |
+| `moveMarker(from, to)` | Moves the marker at `from` to `to`. Throws when there is no marker at `from`, another one at `to`, or `to` is past the song end |
+| `deleteMarker(tick)` | Deletes the marker at the tick. Returns whether there was one |
+| `setKey(tick, sharps, minor)` / `setKey(tick, "A minor")` / `setKey(tick, key)` | Sets the song key from the tick on (a key change after tick 0 is a modulation). The key is a signature (`sharps` -7..7, flats negative, plus `minor`), a name (`"A minor"`, `"Bb major"`, `"F#m"`, `"Eb"`), or a key object from `song.keys()` or `music.parseKey()`. `minor` must be `true` or `false` when given. Throws for a bad key, or for a new key past the song end (a key already there changes in place). Returns whether anything changed: a key equal to the one already at the tick is no change, and so is a new key equal to the key already in force there (changing an existing key change to match the one before it is still written) |
+| `deleteKey(tick)` | Deletes the key change at the tick. Returns whether there was one |
 | `removeTimeRange(start, end, scope)` | Ripple deletion of a range (anything after the range gets automatically shifted forward). `scope` is `{tracks: [i], lanes: [{track, cc}]}` or `{wholeSong: true}` |
 |  `insertTimeRange(at, span, scope)` | Inserts a blank span of time (pushes the existing content to the right). `scope` is `{tracks: [i], lanes: [{track, cc}]}` or `{wholeSong: true}` |
 | `addTrack(voice)` | Adds a new track with the given `voice`. Returns the index of the created track. |
@@ -283,6 +292,37 @@ porydaw.midi.on("message", function (m) {
 ```
 
 See the example plugin [`plugins/examples/midi-monitor`](https://github.com/huderlem/porydaw/blob/main/plugins/examples/midi-monitor) for a panel that shows the ports, held keys, controllers and a message log.
+
+### `porydaw.music`
+
+`porydaw.music` reads chord symbols and keys the way the marker strip does. It needs no song.
+
+| Member | |
+|---|---|
+| `parseChord(text, key?)` | the chord a label (a string) names, or `null`. Without a key only chord symbols (`"Am7"`, `"C/E"`, `"Bb13#11"`, `"N.C."`) parse; with one, Roman numerals do too (`"IV"`, `"V7"`, `"bVII"`, `"vii°"`, resolved in that key) |
+| `detectChord(keys, key?)` | the chord a set of MIDI keys (0–127) spells, or `null`, as Add Marker from Selection names it: the lowest key decides the bass (`[52, 55, 60]` is `C/E`), simpler readings win (`C E G A` with C lowest is `C6`, with A lowest `Am7`), a 7th chord may leave out its 5th, two keys are only a power chord (`C5`), and a cluster is nothing. Notes are spelled as the key spells them (`A#` in B major, `Bb` in F major) |
+| `parseKey(name)` | `"A minor"`, `"Bb major"`, `"F#m"`, `"Eb"` (a bare note is major) → a key object like `song.keys()`' (without `tick`), or `null` |
+
+A `key` argument is optional: a signature number (`sharps`, major), a name, or a key object (`song.keys()`, `song.keyAt()`, `parseKey()`).
+
+A chord is `{name, noChord, root, rootName, bass, bassName, quality, pitchClasses, tones, keys, numeral}`:
+
+- `name`: the canonical symbol, `"Am7"`, `"C/E"`, `"N.C."`. A numeral resolves to its chord: `IV` in A minor is `"D"`.
+- `root`, `bass`: pitch classes 0–11 (`bass` is the slash bass, `null` without one); `rootName`, `bassName` the note names. `root` and `rootName` are `null` for `N.C.`.
+- `quality`: the symbol after the root, `"m7"`, `"maj7"`, `"dim"`, `"7sus4"`, `""` for a major triad.
+- `pitchClasses`: the chord's pitch classes ascending, the bass included; `tones` the chord tones' names from the root up (`["A", "C", "E", "G"]`).
+- `keys`: the MIDI keys the strip plays when its band is clicked: the root in 48–59, the other tones stacked above, a slash bass an octave below, six notes at most.
+- `numeral`: the Roman numeral in the key (`"i7"`, `"V7/C#"`), `null` without a key.
+- `noChord`: `true` for `N.C.` (no pitches: `pitchClasses` and `keys` are empty).
+
+```js
+porydaw.song.markers().forEach(function (m) {
+    if (m.chord && !m.chord.noChord)
+        porydaw.log(m.tick + ": " + m.chord.name + (m.chord.numeral ? " (" + m.chord.numeral + ")" : ""));
+});
+```
+
+See the example plugin [`plugins/examples/chord-stamp`](https://github.com/huderlem/porydaw/blob/main/plugins/examples/chord-stamp), which writes the chord markers' chords into a track.
 
 ### `porydaw.ui`
 

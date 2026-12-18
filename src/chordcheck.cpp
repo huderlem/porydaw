@@ -2,6 +2,7 @@
 #include <QStringList>
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <optional>
 #include <vector>
 
@@ -20,7 +21,12 @@
 // slash bass, parseNumeral(numeralName(c)) == c. Spelling: scale tones as
 // the key spells them, out-of-key notes as their numeral would, the
 // fallbacks, no key. Tone names. Voicing: ranges, close position, slash
-// bass, the 6-note reduction.
+// bass, the 6-note reduction. Detection (M13): a keys → name table
+// (inversions as slash chords, C6 vs Am7 by the bass, a missing 5th under
+// a 7th, power chords, dyads and clusters as nothing, symmetric sets,
+// key-aware spelling), every voiced chord detecting back to its root and
+// pitch classes, and every detecting key set naming a chord that parses
+// back.
 
 namespace {
 
@@ -871,6 +877,224 @@ void checkVoicing()
     }
 }
 
+// ------------------------------------------------------------ detection
+
+struct DetectCase {
+    std::vector<int> keys;
+    std::optional<SongKey> key;
+    const char *name; // chordName of the detected chord; "" = nothing
+};
+
+QString detectText(const std::vector<int> &keys)
+{
+    return QStringLiteral("[%1]").arg(pcsText(keys));
+}
+
+void checkDetection()
+{
+    const QString deg(QChar(0x00B0));
+    const std::optional<SongKey> none;
+    const std::vector<DetectCase> table = {
+        // Triads, every inversion: the lowest key is the slash bass.
+        {{60, 64, 67}, none, "C"},
+        {{64, 67, 72}, none, "C/E"},
+        {{67, 72, 76}, none, "C/G"},
+        {{57, 60, 64}, none, "Am"},
+        {{60, 64, 69}, none, "Am/C"},
+        {{64, 69, 72}, none, "Am/E"},
+        {{59, 62, 65}, none, "Bdim"},
+        {{62, 65, 71}, none, "Bdim/D"},
+        // Doubled and spread keys count once; order does not matter.
+        {{76, 48, 67, 60, 64}, none, "C"},
+        {{40, 72, 79}, none, "C/E"},
+        // Sevenths and their inversions.
+        {{55, 59, 62, 65}, none, "G7"},
+        {{59, 62, 65, 67}, none, "G7/B"},
+        {{60, 64, 67, 71}, none, "Cmaj7"},
+        {{64, 67, 71, 72}, none, "Cmaj7/E"},
+        {{62, 65, 69, 72}, none, "Dm7"},
+        {{59, 62, 65, 69}, none, "Bm7b5"},
+        {{57, 60, 64, 67, 71}, none, "Am9"},
+        {{60, 63, 67, 71}, none, "Cm(maj7)"},
+        // C6 or Am7: the same four pitch classes, the bass decides.
+        {{60, 64, 67, 69}, none, "C6"},
+        {{57, 60, 64, 67}, none, "Am7"},
+        {{60, 63, 67, 69}, none, "Cm6"},
+        // A 7th chord without its 5th.
+        {{60, 64, 70}, none, "C7"},
+        {{60, 63, 70}, none, "Cm7"},
+        {{60, 64, 71}, none, "Cmaj7"},
+        {{55, 59, 65}, none, "G7"},
+        {{60, 64, 70, 74}, none, "C9"},
+        // ... but a triad needs it: C E is no chord, C E A is Am/C.
+        {{60, 64}, none, ""},
+        {{60, 64, 69}, none, "Am/C"},
+        // Power chord: root + 5th, root at the bottom; other dyads nothing.
+        {{60, 67}, none, "C5"},
+        {{48, 55, 60, 67}, none, "C5"},
+        {{55, 60}, none, ""},
+        {{60, 63}, none, ""},
+        {{60, 66}, none, ""},
+        {{60, 72}, none, ""},
+        // A single note, nothing at all.
+        {{60}, none, ""},
+        {{}, none, ""},
+        // Symmetric sets: the lowest key is the root.
+        {{60, 63, 66, 69}, none, "Cdim7"},
+        {{63, 66, 69, 72}, none, "Ebdim7"},
+        {{57, 60, 63, 66}, none, "Adim7"},
+        {{60, 64, 68}, none, "C+"},
+        {{64, 68, 72}, none, "E+"},
+        {{56, 60, 64}, none, "Ab+"},
+        // Sus chords: the bass picks between Csus2 and Gsus4.
+        {{60, 62, 67}, none, "Csus2"},
+        {{55, 60, 62}, none, "Gsus4"},
+        {{60, 65, 67}, none, "Csus4"},
+        {{55, 60, 65, 67}, none, "Csus4/G"},
+        {{55, 60, 62, 65}, none, "G7sus4"},
+        // add9 and the 9ths.
+        {{60, 64, 67, 74}, none, "Cadd9"},
+        {{60, 62, 64, 67}, none, "Cadd9"},
+        {{57, 60, 64, 71}, none, "Amadd9"},
+        {{60, 64, 67, 70, 74}, none, "C9"},
+        {{60, 64, 67, 71, 74}, none, "Cmaj9"},
+        {{60, 64, 67, 69, 74}, none, "C6/9"},
+        {{60, 64, 67, 70, 73}, none, "C7b9"},
+        {{60, 64, 70, 74, 81}, none, "C13"},
+        // A bass outside an otherwise whole chord.
+        {{50, 60, 64, 67}, none, "C/D"},
+        {{43, 65, 69, 72}, none, "F/G"},
+        // Clusters and > 7 pitch classes: nothing.
+        {{60, 61, 62}, none, ""},
+        {{60, 61, 62, 63, 64, 65}, none, ""},
+        {{60, 61, 62, 63, 64, 65, 66, 67}, none, ""},
+        {{60, 62, 64, 65, 67, 69, 71, 72}, none, ""},
+        // No reading with two tones on one pitch class: C Eb A Bb is not
+        // Cm13#9 (#9 = the minor 3rd).
+        {{60, 63, 69, 70}, none, ""},
+        // A missing 5th only under a dominant, major or minor 7th (not
+        // m(maj7)), and a reading at the cost ceiling is no chord: these
+        // read C#m(maj7)/B#, C7/C# and Cmaj7/F# otherwise.
+        {{60, 61, 64}, none, ""},
+        {{48, 61, 64}, none, ""},
+        {{49, 60, 64, 70}, none, ""},
+        {{54, 60, 64, 71}, none, ""},
+        {{59, 60, 64}, none, "Cmaj7/B"},
+        // A pedal: a plain triad over a bass outside it, not a sus chord
+        // (G/C, not Cmaj7sus2); a 7th in the bass stays a 7th chord.
+        {{36, 55, 59, 62}, none, "G/C"},
+        {{36, 57, 61, 64}, none, "A/C"},
+        {{48, 62, 65, 69}, none, "Dm7/C"},
+        {{38, 57, 60, 64}, none, "D7sus2"},
+        // Spelling follows the key: Bb in flat keys and with no key, A# in
+        // sharp keys that spell it so; a chord-tone bass from the root.
+        {{58, 62, 65}, none, "Bb"},
+        {{58, 62, 65}, SongKey{-1, false}, "Bb"},
+        {{58, 62, 65}, SongKey{5, false}, "A#"},
+        {{61, 65, 68}, SongKey{4, false}, "C#"},
+        {{61, 65, 68}, SongKey{-4, false}, "Db"},
+        {{65, 68, 73}, SongKey{4, false}, "C#/E#"},
+        {{54, 57, 61}, SongKey{-6, false}, "Gbm"},
+        {{54, 57, 61}, SongKey{2, false}, "F#m"},
+    };
+    for (const DetectCase &t : table) {
+        const std::optional<chord::Chord> got = chord::detectChord(t.keys, t.key);
+        const QString want = QString::fromLatin1(t.name).replace(QLatin1Char('@'), deg);
+        const QString gotName = got ? chord::chordName(*got) : QString();
+        check(gotName == want,
+              QStringLiteral("detect %1 in %2 → \"%3\", not \"%4\"")
+                  .arg(detectText(t.keys), t.key ? t.key->name() : QStringLiteral("no key"),
+                       gotName, want));
+    }
+
+    // The property, over the derivation suffixes and every root: a chord
+    // voiced root-first (voicing(), no slash bass) detects as a chord with
+    // the voicing's pitch classes and the same root; every detected name
+    // parses back to an equal chord, and in a key too. Exceptions, where a
+    // set reads as a simpler chord on another root (the set is inherently
+    // ambiguous and the cheaper reading wins): none are expected with the
+    // root at the bottom; the list below documents any by suffix.
+    const QStringList suffixes = {
+        "",     "m",    "7",    "maj7",    "m7",  "dim",  "dim7",    "m7b5",     "+",
+        "+7",   "sus2", "sus4", "7sus4",   "5",   "6",    "m6",      "6/9",      "9",
+        "m9",   "maj9", "11",   "m11",     "13",  "add9", "madd9",   "7b9",      "7#9",
+        "9#11", "7b5",  "(b5)", "m(maj7)", "7#5", "13b9", "maj7#11", "sus4add9",
+    };
+    const QStringList roots = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
+    int ran = 0;
+    for (const QString &root : roots) {
+        for (const QString &suffix : suffixes) {
+            const QString symbol = root + suffix;
+            const std::optional<chord::Chord> c = chord::parseChord(symbol);
+            if (!check(c.has_value(), QStringLiteral("\"%1\" did not parse").arg(symbol)))
+                continue;
+            const std::vector<int> keys = chord::voicing(*c);
+            std::vector<int> pcs;
+            for (const int k : keys)
+                pcs.push_back(k % 12);
+            std::sort(pcs.begin(), pcs.end());
+            pcs.erase(std::unique(pcs.begin(), pcs.end()), pcs.end());
+            for (const std::optional<SongKey> &key :
+                 {std::optional<SongKey>(), std::optional<SongKey>(kFMajor),
+                  std::optional<SongKey>(SongKey{4, false})}) {
+                const std::optional<chord::Chord> d = chord::detectChord(keys, key);
+                ran++;
+                if (!check(d && d->pitchClasses() == pcs && d->root == c->root && d->bass < 0,
+                           QStringLiteral("%1 voiced %2 detects as %3")
+                               .arg(symbol, detectText(keys),
+                                    d ? chord::chordName(*d) : QStringLiteral("nothing"))))
+                    continue;
+                const std::optional<chord::Chord> back = chord::parseChord(chord::chordName(*d));
+                check(back && *back == *d,
+                      QStringLiteral("detected %1 does not parse back").arg(chord::chordName(*d)));
+                check(d->rootName == chord::spell(d->root, key),
+                      QStringLiteral("detected %1's root is not spelled as the key spells it")
+                          .arg(chord::chordName(*d)));
+            }
+        }
+    }
+    check(ran == 12 * int(suffixes.size()) * 3, QStringLiteral("detection ran %1").arg(ran));
+
+    // Every key set of 2-7 pitch classes over C..B (one octave, the
+    // lowest key first) that detects at all: the detected name parses back
+    // to an equal chord whose pitch classes are the set; deterministic.
+    int sets = 0;
+    for (int mask = 0; mask < (1 << 12); mask++) {
+        std::vector<int> keys;
+        for (int pc = 0; pc < 12; pc++) {
+            if (mask & (1 << pc))
+                keys.push_back(60 + pc);
+        }
+        if (keys.size() < 2 || keys.size() > 7)
+            continue;
+        const std::optional<chord::Chord> d = chord::detectChord(keys, std::nullopt);
+        if (!d)
+            continue;
+        sets++;
+        std::vector<int> pcs;
+        for (const int k : keys)
+            pcs.push_back(k % 12);
+        const std::optional<chord::Chord> back = chord::parseChord(chord::chordName(*d));
+        const std::optional<chord::Chord> again = chord::detectChord(keys, std::nullopt);
+        // A 7th chord may leave its 5th out: the chord holds the set and at
+        // most that 5th more.
+        std::vector<int> extra;
+        const std::vector<int> dpcs = d->pitchClasses();
+        std::set_difference(dpcs.begin(), dpcs.end(), pcs.begin(), pcs.end(),
+                            std::back_inserter(extra));
+        const bool covers =
+            std::includes(dpcs.begin(), dpcs.end(), pcs.begin(), pcs.end()) &&
+            (extra.empty() || (extra.size() == 1 && extra[0] == (d->root + 7) % 12 &&
+                               d->quality.seventh != chord::Seventh::None));
+        if (!check(back && *back == *d && covers && again &&
+                       chord::chordName(*again) == chord::chordName(*d),
+                   QStringLiteral("%1 detects %2, which does not round-trip")
+                       .arg(detectText(keys), chord::chordName(*d))))
+            return;
+    }
+    check(sets > 300, QStringLiteral("only %1 key sets detect").arg(sets));
+}
+
 } // namespace
 
 int runChordCheck()
@@ -881,6 +1105,7 @@ int runChordCheck()
     checkDerivation();
     checkSpelling();
     checkVoicing();
+    checkDetection();
     if (g_failures == 0)
         std::printf("chordcheck: OK\n");
     return g_failures ? 1 : 0;

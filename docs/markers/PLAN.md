@@ -162,6 +162,41 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
 6. **Name from selection + scripting.** M13 detection (reusing the §3
    tables in reverse, key-aware spelling), M14 API (markers, keys, chord
    parsing) with scriptcheck coverage and plugin docs.
+   As built: `chord::detectChord(keys, key)` tries every pitch class as the
+   root against every quality the parser reads back from its own canonical
+   suffix (minus those with two tones on one pitch class), so a detected name
+   always parses back equal, and picks the cheapest reading (costs in SPEC.md:
+   simple qualities, then root at the bottom; a chord-tone bass is an
+   inversion, a 9th/11th/13th or outside bass costs more, `F/G` not `Fadd9/G`;
+   a 7th chord with a real third may drop its 5th; over a ceiling is no chord,
+   so clusters read as nothing). Inherently ambiguous sets resolve by the bass
+   (C6 / Am7, Csus2 / Gsus4) or, for symmetric dim7 and aug, the lowest key.
+   The command is `markers.add_from_selection` (unbound), the note-menu item
+   "Add Marker from Selection"; the selection is the selected track's (notes
+   never span tracks), and a drum kit / noise / fixed-pitch voice there names
+   nothing (`SongView::trackPitchedAt`, shared with the guide). The prefill is
+   compared against the editor's text before it, so Enter on an untouched
+   prefill writes it. Script API names follow the existing ones: lists are
+   methods (`song.markers()`, `song.keys()`, `song.keyAt(tick)`, like
+   `timeSigs()`), deletes are `edit.deleteMarker` / `edit.deleteKey` (like
+   `deleteTimeSig`), plus `song.markerTickLimit`, `edit.moveMarker`,
+   `edit.setKey(tick, sharps, minor | name | key)` and a new pure
+   `porydaw.music` namespace (`parseChord`, `detectChord`, `parseKey`). The
+   chord object adds `noChord`, `bassName` and `tones` to the plan's fields.
+   Example: `plugins/examples/chord-stamp` ("Stamp chords from markers"), the
+   chord stamper the "Not planned" list below mentions, as a plugin.
+   Review fixes: only Return writes an untouched prefill (a focus-out writes
+   nothing, so clicking back into the roll never renames "Chorus" to the
+   offered "Am"); a missing 5th only under a dominant/major 7th with a major
+   third or a minor 7th with a minor third, and the cost ceiling is exclusive
+   (`C C# E`, `C# C E Bb`, `F# C E B` are no chord); a plain triad over an
+   outside bass costs 35, not 40, and maj7sus +10, so pedals read `G/C` (not
+   Cmaj7sus2) while a 7th in the bass stays `Dm7/C`; `SongDocument::setMarker`
+   holds only inserts to the song end, so a foreign marker past chunk 0's end
+   renames (strip and API), and `edit.setKey` changes a key past the end in
+   place; `edit.setKey` at a tick with no key event writes nothing when the
+   key equals the one in force; `edit.setMarker` needs string text and
+   `setKey`'s `minor` a boolean; `song.markers()` walks the key list once.
 
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,

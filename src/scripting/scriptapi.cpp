@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <set>
 
@@ -386,6 +387,86 @@ QVariantMap noteToVariant(const DocNote &note)
             {QStringLiteral("key"), int(note.key)},
             {QStringLiteral("len"), double(note.duration)},
             {QStringLiteral("vel"), int(note.velocity)}};
+}
+
+QVariantMap keyToVariant(const SongKey &key)
+{
+    QVariantList scale;
+    for (const int pc : key.scalePitchClasses())
+        scale.append(pc);
+    return {
+        {QStringLiteral("tonic"), key.tonicPc()}, {QStringLiteral("tonicName"), key.tonicName()},
+        {QStringLiteral("minor"), key.minor},     {QStringLiteral("sharps"), key.sf},
+        {QStringLiteral("name"), key.name()},     {QStringLiteral("scale"), scale}};
+}
+
+QVariantMap chordToVariant(const chord::Chord &c, const std::optional<SongKey> &key)
+{
+    QVariantList pcs, tones, keys;
+    for (const int pc : c.pitchClasses())
+        pcs.append(pc);
+    for (const chord::SpelledNote &note : chord::toneNames(c, key))
+        tones.append(note.name());
+    for (const int k : chord::voicing(c))
+        keys.append(k);
+    const bool slash = !c.noChord && c.bass >= 0;
+    return {{QStringLiteral("name"), chord::chordName(c)},
+            {QStringLiteral("noChord"), c.noChord},
+            {QStringLiteral("root"), c.noChord ? jsNull() : QVariant(c.root)},
+            {QStringLiteral("rootName"), c.noChord ? jsNull() : QVariant(c.rootName.name())},
+            {QStringLiteral("bass"), slash ? QVariant(c.bass) : jsNull()},
+            {QStringLiteral("bassName"), slash ? QVariant(c.bassName.name()) : jsNull()},
+            {QStringLiteral("quality"), c.noChord ? QString() : chord::qualitySuffix(c.quality)},
+            {QStringLiteral("pitchClasses"), pcs},
+            {QStringLiteral("tones"), tones},
+            {QStringLiteral("keys"), keys},
+            {QStringLiteral("numeral"),
+             key && !c.noChord ? QVariant(chord::numeralName(c, *key)) : jsNull()}};
+}
+
+std::optional<SongKey> parseKeyName(const QString &name)
+{
+    const QString t = name.simplified();
+    if (t.isEmpty())
+        return std::nullopt;
+    static const char kLetters[] = "CDEFGAB";
+    static constexpr int kLetterPc[7] = {0, 2, 4, 5, 7, 9, 11};
+    const char16_t first = t[0].toUpper().unicode();
+    const char *hit = first < 128 && first ? std::strchr(kLetters, char(first)) : nullptr;
+    if (!hit)
+        return std::nullopt;
+    const int letter = int(hit - kLetters);
+    int accidental = 0;
+    qsizetype i = 1;
+    if (i < t.size() && (t[i] == u'#' || t[i] == u'b')) {
+        accidental = t[i] == u'#' ? 1 : -1;
+        i++;
+    }
+    const QString mode = t.mid(i).trimmed();
+    bool minor;
+    if (mode.isEmpty() || mode.compare(QLatin1String("major"), Qt::CaseInsensitive) == 0 ||
+        mode.compare(QLatin1String("maj"), Qt::CaseInsensitive) == 0 || mode == QLatin1String("M"))
+        minor = false;
+    else if (mode.compare(QLatin1String("minor"), Qt::CaseInsensitive) == 0 ||
+             mode.compare(QLatin1String("min"), Qt::CaseInsensitive) == 0 ||
+             mode == QLatin1String("m"))
+        minor = true;
+    else
+        return std::nullopt;
+    const int pc = ((kLetterPc[letter] + accidental) % 12 + 12) % 12;
+    const std::vector<SongKey> keys = SongKey::forTonic(pc, minor);
+    if (keys.empty())
+        return std::nullopt;
+    // The signature that spells the tonic as typed (F# vs Gb major), else
+    // the first (A# major has none: Bb major).
+    QString spelled(QLatin1Char(kLetters[letter]));
+    if (accidental)
+        spelled += QLatin1Char(accidental > 0 ? '#' : 'b');
+    for (const SongKey &key : keys) {
+        if (key.tonicName() == spelled)
+            return key;
+    }
+    return keys.front();
 }
 
 // ---- ApiObject ----
@@ -1410,6 +1491,58 @@ QVariantList SongApi::timeSigs() const
                                {QStringLiteral("denominator"), 1 << sig.denomPow2}});
     }
     return out;
+}
+
+QVariantList SongApi::markers() const
+{
+    QVariantList out;
+    const SongDocument *d = doc();
+    if (!d)
+        return out;
+    // One pass over both sorted lists: keyAt per marker would re-read the
+    // key list each time.
+    const std::vector<DocKeySig> keys = d->keySignatures();
+    size_t next = 0;
+    std::optional<SongKey> key;
+    for (const DocMarker &marker : d->markers()) {
+        while (next < keys.size() && keys[next].tick <= marker.tick)
+            key = keys[next++].key;
+        const std::optional<chord::Chord> c = chord::parseLabel(marker.text, key);
+        out.append(QVariantMap{
+            {QStringLiteral("tick"), double(marker.tick)},
+            {QStringLiteral("text"), marker.text},
+            {QStringLiteral("chord"), c ? QVariant(chordToVariant(*c, key)) : jsNull()}});
+    }
+    return out;
+}
+
+QVariantList SongApi::keys() const
+{
+    QVariantList out;
+    const SongDocument *d = doc();
+    if (!d)
+        return out;
+    for (const DocKeySig &sig : d->keySignatures()) {
+        QVariantMap key = keyToVariant(sig.key);
+        key.insert(QStringLiteral("tick"), double(sig.tick));
+        out.append(key);
+    }
+    return out;
+}
+
+QVariant SongApi::keyAt(double tick) const
+{
+    const SongDocument *d = doc();
+    if (!d)
+        return jsNull();
+    const std::optional<SongKey> key = d->keyAt(clampTick(tick));
+    return key ? QVariant(keyToVariant(*key)) : jsNull();
+}
+
+double SongApi::markerTickLimit() const
+{
+    const SongDocument *d = doc();
+    return d ? double(d->markerTickLimit()) : 0.0;
 }
 
 QVariantList SongApi::tracks() const
@@ -3071,6 +3204,110 @@ void EditApi::deleteTimeSig(double tick)
     done();
 }
 
+bool EditApi::setMarker(double tick, const QString &text)
+{
+    SongDocument *d = begin();
+    if (!d)
+        return false;
+    bool changed = false;
+    const uint64_t at = clampTick(tick);
+    const MarkerTextError error = SongDocument::markerTextError(text);
+    if (error != MarkerTextError::None) {
+        throwError(QStringLiteral("edit.setMarker: ") +
+                   SongView::markerTextErrorMessage(error, text));
+    } else if (at > d->markerTickLimit() && !d->findMarker(at, nullptr)) {
+        throwError(QStringLiteral("edit.setMarker: tick %1 is past the end of the song (%2)")
+                       .arg(at)
+                       .arg(d->markerTickLimit()));
+    } else {
+        changed = d->setMarker(at, text);
+    }
+    done();
+    return changed;
+}
+
+bool EditApi::moveMarker(double from, double to)
+{
+    SongDocument *d = begin();
+    if (!d)
+        return false;
+    bool changed = false;
+    const uint64_t a = clampTick(from), b = clampTick(to);
+    if (!d->findMarker(a, nullptr)) {
+        throwError(QStringLiteral("edit.moveMarker: no marker at tick %1").arg(a));
+    } else if (a != b && d->findMarker(b, nullptr)) {
+        throwError(QStringLiteral("edit.moveMarker: another marker is at tick %1").arg(b));
+    } else if (a != b) {
+        changed = d->moveMarker(a, b);
+        if (!changed)
+            throwError(
+                QStringLiteral("edit.moveMarker: tick %1 is past the end of the song").arg(b));
+    }
+    done();
+    return changed;
+}
+
+bool EditApi::deleteMarker(double tick)
+{
+    SongDocument *d = begin();
+    if (!d)
+        return false;
+    const bool changed = d->deleteMarker(clampTick(tick));
+    done();
+    return changed;
+}
+
+bool EditApi::setKey(double tick, const QVariantMap &spec)
+{
+    SongDocument *d = begin();
+    if (!d)
+        return false;
+    bool changed = false;
+    std::optional<SongKey> key;
+    if (spec.contains(QStringLiteral("name"))) {
+        key = parseKeyName(spec.value(QStringLiteral("name")).toString());
+        if (!key)
+            throwError(QStringLiteral("edit.setKey: \"%1\" is not a key name (\"A minor\", "
+                                      "\"Bb major\")")
+                           .arg(spec.value(QStringLiteral("name")).toString()));
+    } else {
+        bool ok = false;
+        const double sharps = spec.value(QStringLiteral("sharps")).toDouble(&ok);
+        if (!ok || sharps != std::floor(sharps) || sharps < -7 || sharps > 7)
+            throwError(QStringLiteral("edit.setKey: sharps must be an integer -7..7 (flats "
+                                      "negative), or give a name"));
+        else
+            key = SongKey{int(sharps), spec.value(QStringLiteral("minor")).toBool()};
+    }
+    const uint64_t at = clampTick(tick);
+    if (key) {
+        // A key event already at the tick changes in place (even past the
+        // song end: that grows nothing, and an equal key is no change). A
+        // new one equal to the key in force is no change either, as in the
+        // strip's picker.
+        if (d->findKeySig(at, nullptr))
+            changed = d->setKey(at, *key);
+        else if (at > d->markerTickLimit())
+            throwError(QStringLiteral("edit.setKey: tick %1 is past the end of the song (%2)")
+                           .arg(at)
+                           .arg(d->markerTickLimit()));
+        else if (d->keyAt(at) != key)
+            changed = d->setKey(at, *key);
+    }
+    done();
+    return changed;
+}
+
+bool EditApi::deleteKey(double tick)
+{
+    SongDocument *d = begin();
+    if (!d)
+        return false;
+    const bool changed = d->deleteKey(clampTick(tick));
+    done();
+    return changed;
+}
+
 namespace {
 
 bool parseScope(const SongDocument *d, const QVariantMap &spec, RippleScope *scope, QString *error)
@@ -3546,6 +3783,65 @@ void ViewApi::revealKey(int key)
         v->ensureKeyVisible(std::clamp(key, 0, 127));
 }
 
+// ---- MusicApi ----
+
+bool MusicApi::keyArg(const QVariant &value, const char *api, std::optional<SongKey> *out)
+{
+    out->reset();
+    if (!value.isValid() || value.isNull())
+        return true;
+    const QVariantMap spec = value.toMap();
+    if (spec.contains(QStringLiteral("name")) && !spec.contains(QStringLiteral("sharps"))) {
+        *out = parseKeyName(spec.value(QStringLiteral("name")).toString());
+        if (*out)
+            return true;
+    } else {
+        bool ok = false;
+        const double sharps = spec.value(QStringLiteral("sharps")).toDouble(&ok);
+        if (ok && sharps == std::floor(sharps) && sharps >= -7 && sharps <= 7) {
+            *out = SongKey{int(sharps), spec.value(QStringLiteral("minor")).toBool()};
+            return true;
+        }
+    }
+    throwError(QStringLiteral("%1: a key is {sharps: -7..7, minor} or {name: \"A minor\"}")
+                   .arg(QLatin1String(api)));
+    return false;
+}
+
+QVariant MusicApi::parseChord(const QString &text, const QVariant &keyValue)
+{
+    std::optional<SongKey> key;
+    if (!keyArg(keyValue, "music.parseChord", &key))
+        return jsNull();
+    const std::optional<chord::Chord> c = chord::parseLabel(text, key);
+    return c ? QVariant(chordToVariant(*c, key)) : jsNull();
+}
+
+QVariant MusicApi::detectChord(const QVariantList &keys, const QVariant &keyValue)
+{
+    std::optional<SongKey> key;
+    if (!keyArg(keyValue, "music.detectChord", &key))
+        return jsNull();
+    std::vector<int> midi;
+    for (const QVariant &k : keys) {
+        bool ok = false;
+        const double v = k.toDouble(&ok);
+        if (!ok || v != std::floor(v) || v < 0 || v > 127) {
+            throwError(QStringLiteral("music.detectChord: keys must be MIDI keys 0-127"));
+            return jsNull();
+        }
+        midi.push_back(int(v));
+    }
+    const std::optional<chord::Chord> c = chord::detectChord(midi, key);
+    return c ? QVariant(chordToVariant(*c, key)) : jsNull();
+}
+
+QVariant MusicApi::parseKey(const QString &name) const
+{
+    const std::optional<SongKey> key = parseKeyName(name);
+    return key ? QVariant(keyToVariant(*key)) : jsNull();
+}
+
 // ---- MidiApi ----
 
 bool MidiApi::available() const
@@ -3603,6 +3899,7 @@ bool installApi(ScriptHost &host, Plugin &plugin, QString *error)
     add(new IoApi(host, plugin));
     add(new VoicegroupApi(host, plugin));
     add(new MidiApi(host, plugin));
+    add(new MusicApi(host, plugin));
 
     const QJSValue result = factory.call(facades);
     if (result.isError() || !result.isObject()) {

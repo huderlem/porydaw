@@ -8,7 +8,11 @@
 #include <QVariantMap>
 
 #include <memory>
+#include <optional>
 #include <vector>
+
+#include "core/chord.h"
+#include "core/songkey.h"
 
 class QJSEngine;
 class QJsonObject;
@@ -128,6 +132,17 @@ class SongApi : public ApiObject
     Q_INVOKABLE QVariant loop() const;
     // [{tick, numerator, denominator}] sorted by tick.
     Q_INVOKABLE QVariantList timeSigs() const;
+    // Song markers (docs/markers/PLAN.md M14): [{tick, text, chord}] sorted
+    // by tick; chord is null for a plain label, else chordToVariant's
+    // object resolved in the key in force at the marker.
+    Q_INVOKABLE QVariantList markers() const;
+    // Song keys (M15): [keyToVariant + tick] sorted by tick; keyAt is the
+    // key in force at tick, or null.
+    Q_INVOKABLE QVariantList keys() const;
+    Q_INVOKABLE QVariant keyAt(double tick) const;
+    // The last tick a marker or key may sit at (chunk 0's end): past it
+    // one would lengthen the built song.
+    Q_INVOKABLE double markerTickLimit() const;
     // [{index, name, channel, muted, soloed, voice}] for every engine track.
     Q_INVOKABLE QVariantList tracks() const;
     // {track?, from?, to?, selectedOnly?} → [{id, track, tick, key, len, vel}].
@@ -216,6 +231,18 @@ class EditApi : public ApiObject
     Q_INVOKABLE void setLoop(const QJSValue &start, const QJSValue &end);
     Q_INVOKABLE void setTimeSig(double tick, int numerator, int denominator);
     Q_INVOKABLE void deleteTimeSig(double tick);
+
+    // Markers and keys (docs/markers/PLAN.md M14-M15). setMarker adds or
+    // renames (the marker text rules and the song end throw); moveMarker
+    // throws when no marker is at from, another one is at to, or to is past
+    // the song end; deleteMarker / deleteKey return whether one was there.
+    // setKey takes {sharps, minor} (a song.keys() entry too) or {name}
+    // ("A minor", "Bb major", "F#m"); → whether anything changed.
+    Q_INVOKABLE bool setMarker(double tick, const QString &text);
+    Q_INVOKABLE bool moveMarker(double from, double to);
+    Q_INVOKABLE bool deleteMarker(double tick);
+    Q_INVOKABLE bool setKey(double tick, const QVariantMap &key);
+    Q_INVOKABLE bool deleteKey(double tick);
 
     // scope: {tracks?: [i], lanes?: [{track, cc}], wholeSong?: bool}.
     Q_INVOKABLE bool removeTimeRange(double start, double end, const QVariantMap &scope);
@@ -615,6 +642,27 @@ class MidiApi : public ApiObject
     Q_INVOKABLE QVariantList ports() const;
 };
 
+// porydaw.music: pure chord and key helpers (docs/markers/PLAN.md M14),
+// no song needed. A key argument is {sharps, minor} (a song.keys() entry
+// too), {name} or null/undefined for none.
+class MusicApi : public ApiObject
+{
+    Q_OBJECT
+  public:
+    using ApiObject::ApiObject;
+    // A chord symbol (or, with a key, a Roman numeral) → chordToVariant, or
+    // null for anything else.
+    Q_INVOKABLE QVariant parseChord(const QString &text, const QVariant &key);
+    // MIDI keys (0-127) → the chord they spell (chord::detectChord), or null.
+    Q_INVOKABLE QVariant detectChord(const QVariantList &keys, const QVariant &key);
+    // "A minor", "Bb major", "Am", "F#" → keyToVariant, or null.
+    Q_INVOKABLE QVariant parseKey(const QString &name) const;
+
+  private:
+    // The key argument, or nullopt for none; false after throwing.
+    bool keyArg(const QVariant &value, const char *api, std::optional<SongKey> *out);
+};
+
 // Builds the facades into plugin.facades, runs prelude.js against them, and
 // installs `porydaw` + `console` as globals of the plugin's engine. False
 // with *error on failure (a broken prelude is a porydaw bug, not a plugin's).
@@ -622,5 +670,16 @@ bool installApi(ScriptHost &host, Plugin &plugin, QString *error);
 
 // Shared note → JS-object conversion.
 QVariantMap noteToVariant(const DocNote &note);
+// A key as scripts see it: {tonic (pitch class), tonicName, minor, sharps
+// (the signature's -7..7), name ("A minor"), scale (7 pitch classes)}.
+QVariantMap keyToVariant(const SongKey &key);
+// A chord as scripts see it: {name, noChord, root, rootName, bass,
+// bassName, quality, pitchClasses, tones, keys, numeral}; root/rootName
+// null for N.C., bass/bassName null without a slash bass, numeral null
+// without a key.
+QVariantMap chordToVariant(const chord::Chord &chord, const std::optional<SongKey> &key);
+// "A minor", "Bb major", "Am", "Bbm", "F#", "C# minor": the key, or
+// nullopt. A tonic with no major/minor word is major; "m" is minor.
+std::optional<SongKey> parseKeyName(const QString &name);
 
 } // namespace scripting

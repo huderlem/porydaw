@@ -1,0 +1,8 @@
+{
+  "id": "chord-stamp",
+  "name": "Chord Stamp",
+  "version": "1.0.0",
+  "api": 1,
+  "main": "main.js",
+  "description": "Writes the song's chord markers into the selected track as block chords: each chord marker's notes held until the next marker. With a time selection, only the chord markers that start inside it. Plugins menu → Chord Stamp, or bind \"Stamp chords from markers\" in Settings → Keyboard Shortcuts."
+}

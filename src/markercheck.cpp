@@ -169,6 +169,20 @@
 // read device pixels, so the run passes at any QT_SCALE_FACTOR; the strip's
 // bottom separator is a whole hairline under the current band's stripe.
 //
+// From selection (step 6, M13), in a standalone SongView: Add Marker from
+// Selection opens the editor at the earliest selected note's exact tick,
+// prefilled with the detected chord and selected (Return creates it in one
+// step, Escape writes nothing, typing replaces it); a marker already there
+// opens for rename with the chord offered; spelling follows the key (Bb /
+// A#), an inversion names its bass; a cluster offers nothing and Return
+// writes nothing; a drum kit track's notes name nothing; no selection says
+// so; a hidden strip is shown; a locked song opens nothing; the note menu's
+// item (disabled when locked) and the unbound markers.add_from_selection
+// command reach it. Only Return writes an untouched prefill: a focus-out
+// leaves a new tick empty and an existing marker as it was (an edited
+// prefill commits). A foreign marker past chunk 0's end renames in place
+// through the strip without growing a chunk; a new one there is refused.
+//
 // Window: View → Markers is on by default, hides and shows the strip,
 // persists, and the strip's own Hide unchecks it. View → Chord Guide is on
 // by default, unbound, reaches the view and persists; with the strip
@@ -3525,6 +3539,331 @@ void checkChordGuide(const SongInfo &info, uint64_t bar)
         undo->undo();
     check(view.chordGuide() == none, "guide: undoing every marker and the key left marks");
 }
+// M13: Add Marker from Selection. A marker at the earliest selected note's
+// start (exact, not snapped), its editor prefilled with the detected chord
+// and the text selected: Return creates it in one undo step, Escape writes
+// nothing; a marker already there opens for rename with the chord offered;
+// spelling follows the key there; no chord, an empty editor; a drum track,
+// no chord; a locked song, nothing; the note menu's item (enabled only when
+// editable) and the unbound markers.add_from_selection command reach it;
+// a hidden strip is shown.
+void checkFromSelection(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "from selection: the song did not load"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    QStringList status;
+    QObject::connect(&view, &SongView::statusMessage, &view,
+                     [&](const QString &text) { status << text; });
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *roll = view.findChild<QWidget *>(QStringLiteral("pianoRoll"));
+    if (!check(strip && roll, "from selection: the strip or the roll is missing"))
+        return;
+    const auto editor = [&] {
+        return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+    };
+    const auto editorOpen = [&] { return editor() && !editor()->isHidden(); };
+    QUndoStack *undo = doc.undoStack();
+    const int base = undo->index();
+
+    // The first used track (no voicegroup: every voice counts as pitched;
+    // a synthetic all-drum-kit one below).
+    const uint64_t at = bar + 37; // off every grid line
+    int pitched = -1;
+    for (int t = 0; t < 16 && pitched < 0; t++) {
+        if (timeline->tracks[t].used)
+            pitched = t;
+    }
+    if (!check(pitched >= 0 && at < doc.markerTickLimit() && !doc.findMarker(at, nullptr),
+               "from selection: no used track, or the probe tick is taken"))
+        return;
+    view.selectTrack(pitched);
+
+    // Selects keys on the pitched track, the first at `at`, the others a
+    // few ticks later (only the earliest decides the tick).
+    const auto selectKeys = [&](const std::vector<int> &keys, int track) {
+        std::vector<SongView::NoteKey> sel;
+        for (size_t i = 0; i < keys.size(); i++) {
+            const uint64_t tick = at + 5 * ((keys.size() - 1 - i) % 3);
+            DocNote existing;
+            if (!doc.findNote(track, tick, uint8_t(keys[i]), &existing))
+                doc.addNote(track, tick, uint8_t(keys[i]), uint32_t(bar / 4), 100);
+            sel.push_back({uint32_t(tick), uint8_t(keys[i])});
+        }
+        view.selectTrack(track);
+        view.setSelection(sel);
+    };
+
+    // Am (A C E): Return creates "Am" at the earliest note, one step.
+    selectKeys({57, 60, 64}, pitched);
+    const int notesAdded = undo->index();
+    check(view.selectionChordName() == QStringLiteral("Am"),
+          "from selection: A C E does not name Am");
+    check(view.addMarkerFromSelection() && editorOpen() &&
+              editor()->text() == QStringLiteral("Am") &&
+              editor()->selectedText() == QStringLiteral("Am") && !doc.findMarker(at, nullptr),
+          "from selection: the editor did not open prefilled with Am selected, or wrote early");
+    key(editor(), Qt::Key_Return);
+    check(!editorOpen() && markerText(doc, at) == QStringLiteral("Am") &&
+              undo->index() == notesAdded + 1,
+          "from selection: Return on the untouched prefill did not add Am in one step");
+    undo->undo();
+    // Escape: nothing.
+    view.addMarkerFromSelection();
+    if (editorOpen())
+        key(editor(), Qt::Key_Escape);
+    check(!editorOpen() && !doc.findMarker(at, nullptr) && undo->index() == notesAdded,
+          "from selection: Escape wrote a marker");
+    // Typing replaces the prefill.
+    view.addMarkerFromSelection();
+    if (editorOpen()) {
+        key(editor(), Qt::Key_X, Qt::ShiftModifier, QStringLiteral("X"));
+        key(editor(), Qt::Key_Return);
+    }
+    check(markerText(doc, at) == QStringLiteral("X") && undo->index() == notesAdded + 1,
+          "from selection: typing did not replace the prefill");
+    undo->undo();
+
+    // A marker already there: the rename flow, the chord offered.
+    check(doc.setMarker(at, QStringLiteral("Verse")), "from selection: Verse was not added");
+    const int withVerse = undo->index();
+    view.addMarkerFromSelection();
+    check(editorOpen() && editor()->text() == QStringLiteral("Am"),
+          "from selection: an existing marker did not open with the chord offered");
+    if (editorOpen())
+        key(editor(), Qt::Key_Escape);
+    check(markerText(doc, at) == QStringLiteral("Verse") && undo->index() == withVerse,
+          "from selection: Escape on the rename changed the marker");
+    view.addMarkerFromSelection();
+    if (editorOpen())
+        key(editor(), Qt::Key_Return);
+    check(markerText(doc, at) == QStringLiteral("Am") && markerEventsAt(doc, at) == 1 &&
+              undo->index() == withVerse + 1,
+          "from selection: Return did not rename the marker to the chord in one step");
+    undo->undo();
+    undo->undo();
+
+    // Spelling follows the key at the tick: Bb D F is Bb in F major, A# in
+    // B major; no key, Bb. A first inversion names its slash bass.
+    selectKeys({58, 62, 65}, pitched);
+    check(view.selectionChordName() == QStringLiteral("Bb"), "from selection: keyless Bb");
+    check(doc.setKey(0, SongKey{5, false}), "from selection: B major was not set");
+    check(view.selectionChordName() == QStringLiteral("A#"),
+          "from selection: B major does not spell A#");
+    undo->undo();
+    check(doc.setKey(0, SongKey{-1, false}), "from selection: F major was not set");
+    check(view.selectionChordName() == QStringLiteral("Bb"),
+          "from selection: F major does not spell Bb");
+    undo->undo();
+    selectKeys({52, 55, 60}, pitched);
+    check(view.selectionChordName() == QStringLiteral("C/E"),
+          "from selection: E G C does not name C/E");
+
+    // Nothing detected: an empty editor, nothing written on Return.
+    selectKeys({60, 61, 62}, pitched);
+    const int clusterBase = undo->index();
+    view.addMarkerFromSelection();
+    check(editorOpen() && editor()->text().isEmpty(),
+          "from selection: a cluster did not open an empty editor");
+    if (editorOpen())
+        key(editor(), Qt::Key_Return);
+    check(!doc.findMarker(at, nullptr) && undo->index() == clusterBase,
+          "from selection: Return on an empty prefill wrote something");
+
+    // A focus-out (a click back in the roll) on an untouched prefill
+    // writes nothing, over a new tick or an existing marker; an edited
+    // prefill commits on focus-out like typed text.
+    {
+        view.activateWindow();
+        QCoreApplication::processEvents();
+        selectKeys({57, 60, 64}, pitched);
+        const int before = undo->index();
+        const auto focusOut = [&] {
+            roll->setFocus();
+            QCoreApplication::processEvents();
+        };
+        view.addMarkerFromSelection();
+        check(editorOpen(), "from selection: the editor did not open for the focus-out probe");
+        focusOut();
+        check(!editorOpen() && !doc.findMarker(at, nullptr) && undo->index() == before,
+              "from selection: a focus-out wrote the untouched prefill as a new marker");
+        check(doc.setMarker(at, QStringLiteral("Chorus")), "from selection: Chorus not added");
+        const int withChorus = undo->index();
+        view.addMarkerFromSelection();
+        focusOut();
+        check(!editorOpen() && markerText(doc, at) == QStringLiteral("Chorus") &&
+                  undo->index() == withChorus,
+              "from selection: a focus-out renamed an existing marker to the untouched prefill");
+        view.addMarkerFromSelection();
+        if (editorOpen())
+            editor()->setText(QStringLiteral("Am7"));
+        focusOut();
+        check(markerText(doc, at) == QStringLiteral("Am7") && undo->index() == withChorus + 1,
+              "from selection: an edited prefill did not commit on focus-out");
+        while (undo->index() > before)
+            undo->undo();
+    }
+
+    // A foreign marker past chunk 0's end (in a longer chunk) renames in
+    // place through the strip; the chunk ends stay as they were.
+    {
+        const uint64_t limit = doc.markerTickLimit();
+        const uint64_t far = limit + 100;
+        const int before = undo->index();
+        doc.setTrackEndTick(1, limit + 200);
+        doc.insertRawEvent(1, textMeta(far, 0x06, "Far"));
+        std::vector<uint64_t> ends;
+        for (const SmfTrack &track : doc.smf().tracks)
+            ends.push_back(track.endTick);
+        check(markerText(doc, far) == QStringLiteral("Far") && doc.markerTickLimit() == limit,
+              "from selection: the synthetic far marker did not land");
+        check(view.beginMarkerEdit(far) && editorOpen(),
+              "from selection: a marker past the song end did not open for rename");
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Farther"));
+            key(editor(), Qt::Key_Return);
+        }
+        std::vector<uint64_t> after;
+        for (const SmfTrack &track : doc.smf().tracks)
+            after.push_back(track.endTick);
+        check(markerText(doc, far) == QStringLiteral("Farther") && after == ends,
+              "from selection: renaming a marker past the song end failed or grew a chunk");
+        check(!doc.setMarker(far + 1, QStringLiteral("New")),
+              "from selection: a new marker past the song end was added");
+        while (undo->index() > before)
+            undo->undo();
+    }
+
+    // A drum kit voice's keys are not pitches; a square's are.
+    selectKeys({57, 60, 64}, pitched);
+    {
+        auto vg = std::make_unique<LoadedVoiceGroup>();
+        const auto allVoices = [&](uint8_t type) {
+            for (ToneData &voice : vg->voices)
+                voice.type = type;
+            view.setVoicegroup(vg.get());
+        };
+        allVoices(VOICE_KEYSPLIT_ALL);
+        check(view.selectionChordName().isEmpty(),
+              "from selection: a drum kit voice's notes named a chord");
+        allVoices(VOICE_SQUARE_1);
+        check(view.selectionChordName() == QStringLiteral("Am"),
+              "from selection: a square voice's notes did not name Am");
+        view.setVoicegroup(nullptr);
+    }
+
+    // No selection: nothing, with a status message.
+    view.clearSelection();
+    status.clear();
+    check(!view.addMarkerFromSelection() && !editorOpen() && !status.isEmpty(),
+          "from selection: no selection opened the editor or said nothing");
+
+    // A hidden strip is shown.
+    selectKeys({57, 60, 64}, pitched);
+    view.setMarkersVisible(false);
+    view.addMarkerFromSelection();
+    check(view.markersVisible() && editorOpen(), "from selection: a hidden strip was not shown");
+    if (editorOpen())
+        key(editor(), Qt::Key_Escape);
+
+    // Locked: nothing, not even the no-selection hint.
+    doc.setLocked(true);
+    check(!view.addMarkerFromSelection() && !editorOpen(),
+          "from selection: a locked song opened the editor");
+    const std::vector<SongView::NoteKey> kept = view.selection();
+    view.clearSelection();
+    status.clear();
+    check(!view.addMarkerFromSelection() && status.isEmpty(),
+          "from selection: a locked song answered the command");
+    view.setSelection(kept);
+    doc.setLocked(false);
+
+    // The note menu: right-click a selected note. Enabled when editable,
+    // and it opens the prefilled editor.
+    const auto menuItem = [&](bool locked) -> QAction * {
+        doc.setLocked(locked);
+        view.ensureTickVisible(at);
+        view.ensureKeyVisible(64);
+        QCoreApplication::processEvents();
+        const qreal dpr = roll->devicePixelRatioF();
+        const qreal y =
+            (std::round((127 - 64) * view.keyHeight() * dpr - view.scrollY() * dpr) / dpr) +
+            view.keyHeight() / 2;
+        const qreal x = songview::kKeyboardW + view.contentX(double(at)) + 4;
+        sendMouse(roll, QEvent::MouseButtonPress, QPointF(x, y), Qt::RightButton);
+        sendMouse(roll, QEvent::MouseButtonRelease, QPointF(x, y), Qt::RightButton);
+        QCoreApplication::processEvents();
+        QAction *found = nullptr;
+        for (QMenu *menu : roll->findChildren<QMenu *>()) {
+            if (!menu->isVisible())
+                continue;
+            for (QAction *action : menu->actions()) {
+                if (action->objectName() == QStringLiteral("addMarkerFromSelection"))
+                    found = action;
+            }
+        }
+        return found;
+    };
+    {
+        QAction *item = menuItem(true);
+        check(item && !item->isEnabled(),
+              "from selection: the note menu's item is missing or enabled on a locked song");
+        if (item)
+            qobject_cast<QMenu *>(item->parent())->hide();
+        item = menuItem(false);
+        check(item && item->isEnabled() &&
+                  item->text() == SongView::tr("Add Marker from Selection"),
+              "from selection: the note menu's item is missing or disabled");
+        if (item) {
+            item->trigger();
+            qobject_cast<QMenu *>(item->parent())->hide();
+        }
+        QCoreApplication::processEvents();
+        check(editorOpen() && editor()->text() == QStringLiteral("Am") &&
+                  !doc.findMarker(at, nullptr),
+              "from selection: the note menu's item did not open the prefilled editor, or "
+              "wrote before Return");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+    }
+
+    // The command: listed under Markers, unbound, dispatched once bound.
+    {
+        auto &keys = keymap::Registry::instance();
+        const keymap::CommandInfo cmd = keys.command(QStringLiteral("markers.add_from_selection"));
+        check(cmd.id == QStringLiteral("markers.add_from_selection") &&
+                  cmd.category == QStringLiteral("Markers") && keys.bindings(cmd.id).isEmpty(),
+              "from selection: the command is missing, misfiled or bound by default");
+        keys.setBinding(cmd.id, QKeySequence(Qt::ALT | Qt::Key_M));
+        roll->setFocus();
+        key(roll, Qt::Key_M, Qt::AltModifier);
+        check(editorOpen() && editor()->text() == QStringLiteral("Am"),
+              "from selection: the bound command did not open the prefilled editor");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+        keys.resetBinding(cmd.id);
+    }
+
+    while (undo->index() > base)
+        undo->undo();
+    check(!doc.findMarker(at, nullptr), "from selection: undoing everything left a marker");
+}
 } // namespace
 
 bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
@@ -3965,6 +4304,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     checkKeyStrip(*info, bar);
     checkChordStrip(*info, bar);
     checkChordGuide(*info, bar);
+    checkFromSelection(*info, bar);
     {
         MainWindow window;
         window.show();

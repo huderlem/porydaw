@@ -461,9 +461,29 @@ class SongView : public QWidget
     // one there (added when the editor commits non-empty text). Shows the
     // strip if hidden and scrolls tick into view. False when the song is
     // not editable.
-    bool beginMarkerEdit(uint64_t tick);
+    // A non-empty prefill replaces the editor's text (selected, so Enter
+    // writes it and typing replaces it). Only Return writes it as offered:
+    // a focus-out (a click elsewhere, a window switch) or Escape with the
+    // prefill untouched writes nothing; an edited prefill commits on
+    // focus-out like any typed text.
+    bool beginMarkerEdit(uint64_t tick, const QString &prefill = QString());
     // The markers.add_at_cursor command: beginMarkerEdit at the edit cursor.
     void addMarkerAtEditCursor();
+    // M13, the markers.add_from_selection command and the note menu's "Add
+    // Marker from Selection": beginMarkerEdit at the earliest selected note's
+    // start (exactly, clamped to the song end), prefilled with the chord the
+    // selected notes spell (chord::detectChord, spelled in the key in force
+    // there), else empty. On a track whose voice there is unpitched (see
+    // trackPitchedAt) nothing is detected. A marker already at that tick
+    // opens for rename. False with no selection or a song not editable.
+    bool addMarkerFromSelection();
+    // The chord the selected notes spell, as addMarkerFromSelection
+    // prefills it ("" for none), and the tick it would use.
+    QString selectionChordName(uint64_t *tick = nullptr) const;
+    // Whether the track's voice at tick plays its keys as pitches: not a
+    // drum kit (voice_keysplit_all), a noise voice or a fixed-pitch sample
+    // (voice_directsound_no_resample). True when unknown.
+    bool trackPitchedAt(int track, uint64_t tick) const;
     // Writes a marker label typed into the strip (setMarker), announcing
     // why when the text is refused. True when the text was accepted (even
     // if unchanged); an empty label is a no-op.

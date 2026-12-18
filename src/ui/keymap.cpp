@@ -184,6 +184,11 @@ const Def kDefs[] = {
     // through handleEditKey like M/S, so a text field keeps Shift+M.
     {"markers.add_at_cursor", Context::PianoRoll, QT_TR_NOOP("Markers"),
      QT_TR_NOOP("Add Marker at Edit Cursor"), QKeySequence::UnknownKey, "Shift+M"},
+    // M13: a marker at the selection's first note, named after the chord
+    // the selected notes spell. No default key: none is both free in the
+    // roll and natural.
+    {"markers.add_from_selection", Context::PianoRoll, QT_TR_NOOP("Markers"),
+     QT_TR_NOOP("Add Marker from Selection"), QKeySequence::UnknownKey, ""},
     // M6: the edit cursor to the previous / next marker. No default: the
     // natural Ctrl+Left/Right are the roll's Nudge in the same context.
     {"markers.previous", Context::PianoRoll, QT_TR_NOOP("Markers"),

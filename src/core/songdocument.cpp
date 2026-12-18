@@ -2557,14 +2557,17 @@ uint64_t SongDocument::markerTickLimit() const
 
 bool SongDocument::setMarker(uint64_t tick, const QString &text)
 {
-    if (m_smf.tracks.empty() || markerTextError(text) != MarkerTextError::None ||
-        tick > markerTickLimit())
+    if (m_smf.tracks.empty() || markerTextError(text) != MarkerTextError::None)
         return false;
     const QString trimmed = text.trimmed();
     DocMarker existing;
     std::vector<EditOp> ops;
     EditOp op;
     const bool rename = findMarker(tick, &existing);
+    // Only an insert is held to the song end: a rename in place (a foreign
+    // marker past chunk 0's end) never grows a chunk.
+    if (!rename && tick > markerTickLimit())
+        return false;
     if (rename) {
         if (existing.text == trimmed)
             return false;

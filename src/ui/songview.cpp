@@ -520,6 +520,7 @@ enum class NoteMenuChoice {
     Copy,
     Cut,
     Delete,
+    AddMarker,
 };
 // Kept alive by PianoRoll so opening it does not reconstruct its actions.
 // The outside-right-click retarget gesture and the popup style live in the
@@ -540,11 +541,19 @@ class NoteContextMenu final : public ui::ContextMenu
         m_cutAction = addAction(SongView::tr("Cut"));
         m_cutAction->setShortcut(keys.bindings(QStringLiteral("roll.cut")).value(0));
         m_deleteAction = addAction(SongView::tr("Delete"));
+        addSeparator();
+        // M13: a marker named after the chord the selection spells.
+        m_addMarkerAction = addAction(SongView::tr("Add Marker from Selection"));
+        m_addMarkerAction->setObjectName(QStringLiteral("addMarkerFromSelection"));
     }
 
-    void showMenuAt(QPoint globalPos, int velocity)
+    void showMenuAt(QPoint globalPos, int velocity, bool editable)
     {
         m_velocityAction->setText(SongView::tr("Set velocity… (%1)").arg(velocity));
+        m_addMarkerAction->setEnabled(editable);
+        m_addMarkerAction->setShortcut(keymap::Registry::instance()
+                                           .bindings(QStringLiteral("markers.add_from_selection"))
+                                           .value(0));
         // Plugin entries are re-collected on every open: the menu is
         // long-lived, the plugins that fill it are not. Their actions are
         // owned by the plugins — only the membership is ours to drop.
@@ -578,6 +587,8 @@ class NoteContextMenu final : public ui::ContextMenu
             return NoteMenuChoice::Cut;
         if (action == m_deleteAction)
             return NoteMenuChoice::Delete;
+        if (action == m_addMarkerAction)
+            return NoteMenuChoice::AddMarker;
         return NoteMenuChoice::None;
     }
 
@@ -586,6 +597,7 @@ class NoteContextMenu final : public ui::ContextMenu
     QAction *m_copyAction = nullptr;
     QAction *m_cutAction = nullptr;
     QAction *m_deleteAction = nullptr;
+    QAction *m_addMarkerAction = nullptr;
     QList<QPointer<QAction>> m_pluginActions;
 };
 QFont timeRulerFont(const QFont &source)
@@ -3124,7 +3136,8 @@ class PianoRoll : public TimelineSurface
         const std::vector<DocNote> notes = resolveSelection();
         if (notes.empty())
             return;
-        m_noteMenu->showMenuAt(mapToGlobal(localPos.toPoint()), notes.front().velocity);
+        m_noteMenu->showMenuAt(mapToGlobal(localPos.toPoint()), notes.front().velocity,
+                               !doc->isLocked());
     }
 
     // Retargets the open note menu to the note under an outside right-click.
@@ -3174,6 +3187,9 @@ class PianoRoll : public TimelineSurface
         case NoteMenuChoice::Delete:
             doc->deleteNotes(notes);
             m_sv->clearSelection();
+            break;
+        case NoteMenuChoice::AddMarker:
+            m_sv->addMarkerFromSelection();
             break;
         case NoteMenuChoice::None:
             break;
@@ -8942,8 +8958,9 @@ class MarkerStrip : public TimelineSurface
         return out;
     }
 
-    // Opens the inline editor on the marker at tick, or a new one there.
-    void beginEdit(uint64_t tick)
+    // Opens the inline editor on the marker at tick, or a new one there,
+    // showing prefill instead of the marker's text when one is given.
+    void beginEdit(uint64_t tick, const QString &prefill = QString())
     {
         SongDocument *doc = m_sv->document();
         if (!editable() || !doc)
@@ -8957,7 +8974,7 @@ class MarkerStrip : public TimelineSurface
             m_editor->setPlaceholderText(SongView::tr("Marker name"));
             m_editor->installEventFilter(this);
             connect(m_editor, &QLineEdit::editingFinished, this,
-                    [this] { finishEdit(true, false); });
+                    [this] { finishEdit(true, false, false); });
         }
         DocMarker existing;
         m_editNew = !doc->findMarker(tick, &existing);
@@ -8972,8 +8989,12 @@ class MarkerStrip : public TimelineSurface
         m_editor->setFont(labelFont());
         m_editor->setText(m_editNew ? QString() : existing.text);
         // As shown (the editor truncates a foreign over-long name): leaving
-        // it untouched must not rewrite the marker.
+        // it untouched must not rewrite the marker. A prefill (M13) differs
+        // from that, so Enter on it as offered writes it.
         m_editOriginal = m_editor->text();
+        m_editPrefill = prefill;
+        if (!prefill.isEmpty())
+            m_editor->setText(prefill);
         placeEditor();
         m_editor->show();
         m_editor->setFocus();
@@ -8981,7 +9002,7 @@ class MarkerStrip : public TimelineSurface
         invalidateContent();
     }
 
-    void cancelEdit() { finishEdit(false, false); }
+    void cancelEdit() { finishEdit(false, false, false); }
     bool editing() const { return m_editor && !m_editor->isHidden(); }
     QLineEdit *editor() const { return m_editor; }
 
@@ -9426,11 +9447,11 @@ class MarkerStrip : public TimelineSurface
         if (watched == m_editor && event->type() == QEvent::KeyPress) {
             auto *keyEvent = static_cast<QKeyEvent *>(event);
             if (keyEvent->key() == Qt::Key_Escape) {
-                finishEdit(false, true);
+                finishEdit(false, true, false);
                 return true;
             }
             if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
-                finishEdit(true, true);
+                finishEdit(true, true, true);
                 return true;
             }
         }
@@ -9597,7 +9618,9 @@ class MarkerStrip : public TimelineSurface
         m_editor->setGeometry(left, 0, w, height() - lyt::singlePixel());
     }
 
-    void finishEdit(bool commit, bool restoreFocus)
+    // byReturn: Return/Enter, the only way an untouched prefill (M13) is
+    // written; a focus-out (a click elsewhere, a window switch) leaves it.
+    void finishEdit(bool commit, bool restoreFocus, bool byReturn)
     {
         // isHidden, not isVisible: offscreen harnesses never show the view.
         // m_finishing blocks the editingFinished that hide()'s focus-out
@@ -9611,7 +9634,11 @@ class MarkerStrip : public TimelineSurface
         m_finishing = false;
         // Untouched text writes nothing: a foreign marker the editor shows
         // truncated (or with control bytes it refuses) must not be rewritten
-        // by a click elsewhere.
+        // by a click elsewhere. Nor may an offered chord name (the prefill)
+        // replace or add a marker unless Return accepts it.
+        const bool untouchedPrefill = !m_editPrefill.isEmpty() && text == m_editPrefill;
+        if (untouchedPrefill && !byReturn)
+            commit = false;
         if (commit && text != m_editOriginal && m_sv->commitMarkerText(tick, text) &&
             !text.trimmed().isEmpty()) {
             m_focusTick = tick;
@@ -9634,6 +9661,7 @@ class MarkerStrip : public TimelineSurface
     bool m_editNew = false;  // the editor names a marker not yet in the song
     uint64_t m_editTick = 0; // where the editor's marker is (or will be)
     QString m_editOriginal;  // the editor's text as opened
+    QString m_editPrefill;   // the offered text (M13), empty for none
     bool m_hasFocusMarker = false;
     uint64_t m_focusTick = 0; // the marker F2/Delete act on (with m_hasFocusMarker)
     bool m_dragging = false;  // left press on an edge: a move, committed on release
@@ -10846,6 +10874,20 @@ void SongView::setChordGuideEnabled(bool on)
     updateChordGuide();
 }
 
+bool SongView::trackPitchedAt(int track, uint64_t tick) const
+{
+    if (!m_timeline || !m_voicegroup || track < 0 || track >= 16)
+        return true;
+    const int program = programAtTick(track, tick);
+    if (program < 0 || program >= VOICEGROUP_SIZE)
+        return true;
+    const uint8_t type = m_voicegroup->voices[program].type;
+    const int cgb = type & VOICE_TYPE_CGB_MASK;
+    const bool split = type & (VOICE_KEYSPLIT | VOICE_KEYSPLIT_ALL);
+    return !(type & VOICE_KEYSPLIT_ALL) && !(!split && cgb == VOICE_NOISE) &&
+           !(!split && cgb == 0 && (type & VOICE_TYPE_FIX));
+}
+
 void SongView::updateChordGuide()
 {
     songview::ChordGuide guide;
@@ -10855,17 +10897,7 @@ void SongView::updateChordGuide()
     // at its own rate whatever the key; the _alt squares and wave carry the
     // same FIX bit but only quantize their pitch, and a reversed sample
     // (TYPE_REV) still follows the key.
-    bool pitched = true;
-    if (m_timeline && m_voicegroup && m_selectedTrack >= 0 && m_selectedTrack < 16) {
-        const int program = programAtTick(m_selectedTrack, markerPositionTick());
-        if (program >= 0 && program < VOICEGROUP_SIZE) {
-            const uint8_t type = m_voicegroup->voices[program].type;
-            const int cgb = type & VOICE_TYPE_CGB_MASK;
-            const bool split = type & (VOICE_KEYSPLIT | VOICE_KEYSPLIT_ALL);
-            pitched = !(type & VOICE_KEYSPLIT_ALL) && !(!split && cgb == VOICE_NOISE) &&
-                      !(!split && cgb == 0 && (type & VOICE_TYPE_FIX));
-        }
-    }
+    const bool pitched = trackPitchedAt(m_selectedTrack, markerPositionTick());
     if (m_chordGuideOn && m_timeline && pitched) {
         if (m_currentChord && !m_currentChord->noChord) {
             for (const int pc : m_currentChord->pitchClasses())
@@ -11137,7 +11169,7 @@ uint64_t SongView::markerSongEndTick() const
     return end;
 }
 
-bool SongView::beginMarkerEdit(uint64_t tick)
+bool SongView::beginMarkerEdit(uint64_t tick, const QString &prefill)
 {
     if (!m_document || m_document->isLocked() || !m_timeline)
         return false;
@@ -11147,13 +11179,47 @@ bool SongView::beginMarkerEdit(uint64_t tick)
             setMarkersVisible(true);
     }
     ensureTickVisible(tick);
-    m_markerStrip->beginEdit(tick);
+    m_markerStrip->beginEdit(tick, prefill);
     return true;
 }
 
 void SongView::addMarkerAtEditCursor()
 {
     beginMarkerEdit(m_editCursorTick);
+}
+
+QString SongView::selectionChordName(uint64_t *tickOut) const
+{
+    const std::vector<DocNote> notes = resolveSelection();
+    if (notes.empty())
+        return QString();
+    uint64_t tick = UINT64_MAX;
+    std::vector<int> keys;
+    for (const DocNote &note : notes) {
+        tick = std::min(tick, note.tick);
+        keys.push_back(note.key);
+    }
+    if (m_document)
+        tick = std::min(tick, m_document->markerTickLimit());
+    if (tickOut)
+        *tickOut = tick;
+    if (!trackPitchedAt(m_selectedTrack, tick))
+        return QString();
+    const std::optional<chord::Chord> found = chord::detectChord(keys, keyAt(tick));
+    return found ? chord::chordName(*found) : QString();
+}
+
+bool SongView::addMarkerFromSelection()
+{
+    if (!m_document || m_document->isLocked() || !m_timeline)
+        return false;
+    uint64_t tick = 0;
+    if (resolveSelection().empty()) {
+        announce(tr("Select some notes to name a marker after."));
+        return false;
+    }
+    const QString name = selectionChordName(&tick);
+    return beginMarkerEdit(tick, name);
 }
 
 QString SongView::markerTextErrorMessage(MarkerTextError error, const QString &text)
@@ -12773,6 +12839,12 @@ bool SongView::handleEditKey(QKeyEvent *event, keymap::Context surface)
     if (keys.matches(event, QStringLiteral("markers.add_at_cursor"))) {
         if (!event->isAutoRepeat())
             addMarkerAtEditCursor();
+        event->accept();
+        return true;
+    }
+    if (keys.matches(event, QStringLiteral("markers.add_from_selection"))) {
+        if (!event->isAutoRepeat())
+            addMarkerFromSelection();
         event->accept();
         return true;
     }

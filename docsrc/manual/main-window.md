@@ -153,6 +153,27 @@ bass, 3rd and 7th longest. It also works during playback, but
 never while recording. Turn it off with `Edit -> Settings -> Audio -> Play chord
 markers on click`.
 
+### Naming a marker after the notes
+
+Select the notes of a chord in the roll, right-click one of them and choose **Add
+Marker from Selection**. A new marker opens for naming where the earliest selected
+note starts (exactly there, not on the grid), with the chord those notes make
+already filled in, like `Am`, `G7` or `C/E`. Press Enter to keep it, or just type to
+replace it. Escape, or clicking somewhere else without changing the name, adds
+nothing (and leaves an existing marker's name alone). If a marker is already there, it opens for
+renaming with the chord offered instead. It's also a command, *Add Marker from
+Selection*, which has no key until you give it one in `Edit -> Settings ->
+Keyboard Shortcuts`.
+
+The chord is worked out from which notes are selected, not their order or octave,
+and the lowest note decides the bass: `E G C` is `C/E`, `C E G A` is `C6` but `A C
+E G` is `Am7`. A seventh chord may leave out its 5th (`C E Bb` is `C7`), a chord over a
+different bass note reads as a slash chord (`G B D` over C is `G/C`), and two
+notes only count as a power chord (`C G` is `C5`). When the notes don't make a
+chord the strip knows, or the track's instrument is a drum kit, noise or a
+fixed-pitch sample, the name starts empty. Note names follow the song's key there
+(`Bb` in F major, `A#` in B major).
+
 ### Chord guide
 
 While the edit cursor (or, during playback, the playhead) is in a chord marker's

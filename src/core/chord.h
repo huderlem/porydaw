@@ -138,6 +138,27 @@ SpelledNote spell(int pitchClass, const std::optional<SongKey> &key);
 // accidental. Empty for N.C.
 std::vector<SpelledNote> toneNames(const Chord &chord, const std::optional<SongKey> &key);
 
+// M13 chord detection, parseChord's reverse: the chord a set of MIDI keys
+// spells, or nullopt. Distinct pitch classes decide; the lowest key decides
+// the bass. Every reading is tried: each pitch class as the root, against
+// every quality the parser accepts (so chordName() of the result parses
+// back to an equal chord), a missing perfect 5th allowed under a dominant
+// or major 7th with a major third or a minor 7th with a minor third ("C7"
+// from C E Bb), and a lowest key that is not the root
+// becoming a slash bass (an inversion "C/E", or a bass outside the chord
+// "C/D" when the rest is a whole chord; a plain triad over such a bass, a
+// pedal, "G/C", is cheaper). The cheapest reading wins: triads
+// are cheapest, then sixths, sevenths and add9, then sus chords, extended
+// and altered chords; a slash bass, a missing 5th and a bass outside the
+// chord each add to the cost, the inversion less than any exotic reading
+// with the root lowest (E G C is C/E, not Em#5), so with the root lowest
+// the simpler reading wins: C E G A is C6, A C E G Am7. Ties go to the root
+// nearer the bottom, then the simpler quality. One pitch class, more than 7,
+// or two that are not a root and the 5th above it (the power chord "C5")
+// read as nothing. Root and bass are spelled as spell() does in key (a
+// chord-tone bass from the root: C#/E#, never C#/F). Deterministic.
+std::optional<Chord> detectChord(const std::vector<int> &keys, const std::optional<SongKey> &key);
+
 // M11 audition voicing as MIDI keys, ascending: the root in 48-59, the
 // other tones stacked upward in close position in chord-tone order (a pitch
 // class sounds once: C9sus2's 9th is its sus2), a slash bass one octave

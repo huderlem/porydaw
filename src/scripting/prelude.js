@@ -4,7 +4,7 @@
 // result's `porydaw` and `console` as globals. ES2017 at most: Qt 6.2's
 // QJSEngine is the floor.
 (function (host, song, selection, cursor, transport, actions, storage, project, edit, view,
-          audio, ui, io, voicegroup, midi) {
+          audio, ui, io, voicegroup, midi, music) {
     "use strict";
 
     var listeners = {};
@@ -125,6 +125,25 @@
     // and passed straight back.
     function isList(x) {
         return Array.isArray(x) || isSequence(x);
+    }
+    // A key argument: a sharps count (+ minor), a name ("A minor"), or an
+    // object with sharps/minor (song.keys(), music.parseKey()).
+    function keySpec(key, minor, api) {
+        if (typeof key === "number") {
+            if (minor !== undefined && typeof minor !== "boolean")
+                throw new TypeError(api + ": minor must be true or false");
+            return { sharps: key, minor: !!minor };
+        }
+        if (typeof key === "string") return { name: key };
+        if (key !== null && typeof key === "object") {
+            if (typeof key.sharps === "number") return { sharps: key.sharps, minor: !!key.minor };
+            if (typeof key.name === "string") return { name: key.name };
+        }
+        throw new TypeError(api + ": expected sharps (-7..7), a key name or a key object");
+    }
+    // An optional key argument: undefined/null for none.
+    function optionalKey(key, api) {
+        return key === undefined || key === null ? null : keySpec(key, false, api);
     }
     // Note arguments: one note or id, or an array of either.
     function toIds(x) {
@@ -271,6 +290,12 @@
             save: function () { return song.save(); },
             loop: function () { return plain(song.loop()); },
             timeSigs: function () { return list(song.timeSigs()); },
+            // [{tick, text, chord}]: chord null for a plain label.
+            markers: function () { return plain(song.markers()); },
+            // [{tick, tonic, tonicName, minor, sharps, name, scale}]
+            keys: function () { return plain(song.keys()); },
+            keyAt: function (tick) { return plain(song.keyAt(tick)); },
+            get markerTickLimit() { return song.markerTickLimit(); },
             tracks: function () { return list(song.tracks()); },
             notes: function (opts) { return list(song.notes(opts || {})); },
             note: function (id) { return song.note(id); },
@@ -367,6 +392,19 @@
                 edit.setTimeSig(tick, numerator, denominator);
             },
             deleteTimeSig: function (tick) { edit.deleteTimeSig(tick); },
+            setMarker: function (tick, text) {
+                if (typeof text !== "string")
+                    throw new TypeError("edit.setMarker: expected the marker's text (a string)");
+                return edit.setMarker(tick, text);
+            },
+            moveMarker: function (from, to) { return edit.moveMarker(from, to); },
+            deleteMarker: function (tick) { return edit.deleteMarker(tick); },
+            // setKey(tick, sharps, minor), setKey(tick, "A minor") or
+            // setKey(tick, key) with a song.keys() / music.parseKey() entry.
+            setKey: function (tick, key, minor) {
+                return edit.setKey(tick, keySpec(key, minor, "edit.setKey"));
+            },
+            deleteKey: function (tick) { return edit.deleteKey(tick); },
             removeTimeRange: function (start, end, scope) {
                 return edit.removeTimeRange(start, end, scope || {});
             },
@@ -607,6 +645,27 @@
             symbols: function () { return plain(voicegroup.symbols()); },
             typicalAdsr: function (type, symbol) {
                 return plain(voicegroup.typicalAdsr(String(type), symbol === undefined ? "" : String(symbol)));
+            }
+        },
+
+        // Chord and key helpers (pure: no song needed). A key argument is
+        // optional: sharps, a name or a key object.
+        music: {
+            parseChord: function (text, key) {
+                if (typeof text !== "string")
+                    throw new TypeError("music.parseChord: expected a string");
+                return plain(music.parseChord(text, optionalKey(key, "music.parseChord")));
+            },
+            detectChord: function (keys, key) {
+                if (!isList(keys))
+                    throw new TypeError("music.detectChord: expected an array of MIDI keys");
+                return plain(music.detectChord(Array.prototype.slice.call(keys),
+                                               optionalKey(key, "music.detectChord")));
+            },
+            parseKey: function (name) {
+                if (typeof name !== "string")
+                    throw new TypeError("music.parseKey: expected a string");
+                return plain(music.parseKey(name));
             }
         },
 

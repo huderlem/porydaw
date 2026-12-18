@@ -755,6 +755,231 @@ std::vector<SpelledNote> toneNames(const Chord &c, const std::optional<SongKey> 
     return out;
 }
 
+namespace {
+
+// detectChord's vocabulary: every quality the parser reads back from its
+// own canonical suffix, with its tones as a pitch-class mask above the root
+// and its cost (lower reads simpler). Built once.
+struct DetectQuality {
+    Quality quality;
+    uint16_t mask = 0;      // bit (interval % 12) for each chord tone
+    uint16_t core = 0;      // ... of the root, 3rd/sus, 5th, 6th and 7th
+    int tones = 0;          // bits in mask
+    int cost = 0;           // detectChord's simplicity rank
+    bool omitFifth = false; // a perfect 5th a sounding chord may leave out
+    bool triad = false;     // a plain major or minor triad (a pedal's chord)
+};
+
+int qualityCost(const Quality &q)
+{
+    using namespace tension;
+    int cost = 0;
+    if (q.third == Third::Sus2 || q.third == Third::Sus4)
+        cost += q.seventh == Seventh::Major ? 30 : 20; // maj7sus: rare
+    const bool minor = q.third == Third::Minor;
+    if (q.fifth == Fifth::Flat) {
+        // dim, dim7 and m7b5 are everyday chords; other flat 5ths are not.
+        const bool dimFamily = minor && !q.sixth &&
+                               (q.seventh == Seventh::Diminished || q.seventh == Seventh::Minor ||
+                                (q.seventh == Seventh::None && !q.tensions));
+        cost += dimFamily ? 10 : 30;
+    } else if (q.fifth == Fifth::Sharp) {
+        cost += q.third == Third::Major && !q.sixth ? 10 : 30; // aug, aug7
+    }
+    if (q.sixth)
+        cost += 10;
+    if (q.seventh != Seventh::None)
+        cost += minor && q.seventh == Seventh::Major ? 20 : 10;
+    const bool seventhOrSixth = q.seventh != Seventh::None || q.sixth;
+    if (q.tensions & kNine)
+        cost += seventhOrSixth ? 10 : 15;
+    if (q.tensions & kEleven)
+        cost += seventhOrSixth ? 15 : 20;
+    if (q.tensions & kThirteen)
+        cost += 15;
+    for (const uint8_t bit : {kFlatNine, kSharpNine, kSharpEleven, kFlatThirteen}) {
+        if (q.tensions & bit)
+            cost += 25;
+    }
+    return cost;
+}
+
+const std::vector<DetectQuality> &detectVocabulary()
+{
+    static const std::vector<DetectQuality> vocabulary = [] {
+        std::vector<DetectQuality> out;
+        const Third thirds[] = {Third::Major, Third::Minor, Third::Sus4, Third::Sus2};
+        const Fifth fifths[] = {Fifth::Perfect, Fifth::Flat, Fifth::Sharp};
+        const Seventh sevenths[] = {Seventh::None, Seventh::Minor, Seventh::Major,
+                                    Seventh::Diminished};
+        for (const Third third : thirds) {
+            for (const Fifth fifth : fifths) {
+                for (const Seventh seventh : sevenths) {
+                    for (const bool sixth : {false, true}) {
+                        for (int tensions = 0; tensions < 128; tensions++) {
+                            Quality q;
+                            q.third = third;
+                            q.fifth = fifth;
+                            q.seventh = seventh;
+                            q.sixth = sixth;
+                            q.tensions = uint8_t(tensions);
+                            const std::optional<Chord> parsed =
+                                parseChord(QStringLiteral("C") + qualitySuffix(q));
+                            if (!parsed || parsed->bass >= 0 || parsed->quality != q)
+                                continue;
+                            DetectQuality d;
+                            d.quality = q;
+                            Chord c;
+                            c.quality = q;
+                            for (const int semis : c.intervals()) {
+                                d.mask |= uint16_t(1u << mod12(semis));
+                                if (semis < 12)
+                                    d.core |= uint16_t(1u << semis);
+                            }
+                            for (int pc = 0; pc < 12; pc++)
+                                d.tones += (d.mask >> pc) & 1;
+                            // Two tones on one pitch class (m#9, #5b13,
+                            // 9sus2) is no reading a set should get.
+                            if (d.tones != int(c.intervals().size()))
+                                continue;
+                            d.cost = qualityCost(q);
+                            d.triad = (third == Third::Major || third == Third::Minor) &&
+                                      fifth == Fifth::Perfect && seventh == Seventh::None &&
+                                      !sixth && !tensions;
+                            // Without its 5th a sus chord is anyone's, and
+                            // a minor-major 7th (C Eb B) reads as nonsense
+                            // elsewhere (C#m(maj7)/B# from C C# E).
+                            d.omitFifth = fifth == Fifth::Perfect && !sixth &&
+                                          ((third == Third::Major && (seventh == Seventh::Minor ||
+                                                                      seventh == Seventh::Major)) ||
+                                           (third == Third::Minor && seventh == Seventh::Minor));
+                            out.push_back(d);
+                        }
+                    }
+                }
+            }
+        }
+        // Cheapest first, then fewer tones: the first match of a cost wins.
+        std::stable_sort(out.begin(), out.end(),
+                         [](const DetectQuality &a, const DetectQuality &b) {
+                             return a.cost != b.cost ? a.cost < b.cost : a.tones < b.tones;
+                         });
+        return out;
+    }();
+    return vocabulary;
+}
+
+uint16_t rotateMask(uint16_t mask, int root)
+{
+    uint16_t out = 0;
+    for (int i = 0; i < 12; i++) {
+        if (mask & (1u << i))
+            out |= uint16_t(1u << mod12(i + root));
+    }
+    return out;
+}
+
+// detectChord's extra costs: a slash bass that is the 3rd/sus tone, 5th,
+// 6th or 7th (an inversion), one outside the chord or a 9th/11th/13th (F/G,
+// not Fadd9/G), a left-out 5th. A reading costing kMaxCost or more (a
+// cluster read as a 13th over a stray bass, a maj7 over a stray bass) is
+// no chord.
+constexpr int kInversionCost = 20;
+constexpr int kOutsideBassCost = 40;
+// A plain triad over a bass outside it: a pedal (G/C), common enough to
+// beat a sus or maj7sus reading of the same set (Cmaj7sus2), yet dearer
+// than a 7th chord with its 7th in the bass (Dm7/C, not Dm/C).
+constexpr int kPedalCost = 35;
+constexpr int kOmittedFifthCost = 10;
+constexpr int kMaxCost = 60;
+
+} // namespace
+
+std::optional<Chord> detectChord(const std::vector<int> &keys, const std::optional<SongKey> &key)
+{
+    if (keys.empty())
+        return std::nullopt;
+    const int lowestKey = *std::min_element(keys.begin(), keys.end());
+    const int lowest = mod12(lowestKey);
+    uint16_t set = 0;
+    for (const int k : keys)
+        set |= uint16_t(1u << mod12(k));
+    std::vector<int> roots; // the set's pitch classes, the lowest key's first
+    for (int i = 0; i < 12; i++) {
+        if (set & (1u << mod12(lowest + i)))
+            roots.push_back(mod12(lowest + i));
+    }
+    if (roots.size() < 2 || roots.size() > 7)
+        return std::nullopt;
+
+    Chord best;
+    int bestCost = -1;
+    if (roots.size() == 2) {
+        // Only the power chord, root at the bottom.
+        if (roots[1] != mod12(lowest + 7))
+            return std::nullopt;
+        best.root = lowest;
+        best.quality.third = Third::None;
+        bestCost = 0;
+    } else {
+        for (const int root : roots) {
+            for (const DetectQuality &d : detectVocabulary()) {
+                if (bestCost >= 0 && d.cost >= bestCost)
+                    break; // sorted by cost: nothing cheaper follows
+                const uint16_t tones = rotateMask(d.mask, root);
+                const uint16_t noFifth =
+                    d.omitFifth ? uint16_t(tones & ~(1u << mod12(root + 7))) : uint16_t(0);
+                const uint16_t lowBit = uint16_t(1u << lowest);
+                int cost = -1;
+                int bass = -1;
+                for (const bool omit : {false, true}) {
+                    if (omit && !d.omitFifth)
+                        break;
+                    const uint16_t want = omit ? noFifth : tones;
+                    const int extra = omit ? kOmittedFifthCost : 0;
+                    int c = -1;
+                    int b = -1;
+                    if (want == set) {
+                        const bool coreBass = rotateMask(d.core, root) & lowBit;
+                        c = d.cost + extra +
+                            (root == lowest ? 0
+                             : coreBass     ? kInversionCost
+                                            : kOutsideBassCost);
+                        b = root == lowest ? -1 : lowest;
+                    } else if (!(want & lowBit) && (want | lowBit) == set) {
+                        c = d.cost + extra + (d.triad ? kPedalCost : kOutsideBassCost);
+                        b = lowest;
+                    }
+                    if (c >= 0 && (cost < 0 || c < cost)) {
+                        cost = c;
+                        bass = b;
+                    }
+                }
+                if (cost >= 0 && (bestCost < 0 || cost < bestCost)) {
+                    bestCost = cost;
+                    best = Chord();
+                    best.root = root;
+                    best.bass = bass;
+                    best.quality = d.quality;
+                }
+            }
+        }
+    }
+    if (bestCost < 0 || bestCost >= kMaxCost)
+        return std::nullopt;
+    best.rootName = spell(best.root, key);
+    if (best.bass >= 0) {
+        best.bassName = spell(best.bass, key);
+        for (const SpelledNote &tone : toneNames(best, key)) {
+            if (tone.pitchClass() == best.bass) {
+                best.bassName = tone;
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 std::vector<int> voicing(const Chord &c, int maxNotes)
 {
     std::vector<int> out;

@@ -101,6 +101,47 @@ declare namespace porydaw {
         numerator: number;
         denominator: number;
     }
+    /** A key (signature) as song.keys(), song.keyAt() and music.parseKey() give it. */
+    interface Key {
+        /** Pitch class of the tonic, 0 = C .. 11 = B. */
+        tonic: number;
+        tonicName: string;
+        minor: boolean;
+        /** The signature: -7..7, flats negative. */
+        sharps: number;
+        /** "A minor", "Bb major". */
+        name: string;
+        /** The scale's 7 pitch classes from the tonic up (natural minor in a minor key). */
+        scale: number[];
+    }
+    /** A key argument: a signature (major), a name ("A minor") or a Key. */
+    type KeyArg = number | string | Key | { sharps: number; minor?: boolean } | { name: string };
+    interface Chord {
+        /** The canonical symbol: "Am7", "C/E", "N.C.". */
+        name: string;
+        noChord: boolean;
+        /** Pitch class 0-11; null for N.C. */
+        root: number | null;
+        rootName: string | null;
+        /** The slash bass's pitch class, null without one. */
+        bass: number | null;
+        bassName: string | null;
+        /** The suffix after the root: "m7", "maj7", "" for a major triad. */
+        quality: string;
+        pitchClasses: number[];
+        /** The chord tones' names, root first. */
+        tones: string[];
+        /** The strip's audition voicing as MIDI keys, ascending. */
+        keys: number[];
+        /** The Roman numeral in the key, null without a key. */
+        numeral: string | null;
+    }
+    interface Marker {
+        tick: number;
+        text: string;
+        /** null for a plain label. */
+        chord: Chord | null;
+    }
     interface Track {
         index: number;
         name: string;
@@ -177,6 +218,11 @@ declare namespace porydaw {
         function save(): boolean;
         function loop(): { start: number; end: number } | null;
         function timeSigs(): TimeSig[];
+        function markers(): Marker[];
+        function keys(): (Key & { tick: number })[];
+        function keyAt(tick: number): Key | null;
+        /** The last tick a marker or key may sit at (the song end). */
+        const markerTickLimit: number;
         function tracks(): Track[];
         function notes(opts?: TickRange & { track?: number; selectedOnly?: boolean }): Note[];
         function note(id: number): Note | null;
@@ -259,6 +305,12 @@ declare namespace porydaw {
         function setVoice(slot: number, spec: Partial<Omit<Voice, "slot" | "kind">>): void;
         function setTimeSig(tick: number, numerator: number, denominator: number): void;
         function deleteTimeSig(tick: number): void;
+        function setMarker(tick: number, text: string): boolean;
+        function moveMarker(from: number, to: number): boolean;
+        function deleteMarker(tick: number): boolean;
+        function setKey(tick: number, sharps: number, minor?: boolean): boolean;
+        function setKey(tick: number, key: KeyArg): boolean;
+        function deleteKey(tick: number): boolean;
         function removeTimeRange(start: number, end: number, scope: Scope): boolean;
         function insertTimeRange(at: number, span: number, scope: Scope): boolean;
         function moveRange(start: number, end: number, scope: Scope, dTick: number): number;
@@ -421,6 +473,13 @@ declare namespace porydaw {
         function on(event: "message", fn: (message: MidiMessage) => void): Unsubscribe;
         function on(event: "ports", fn: (ports: MidiPort[]) => void): Unsubscribe;
         function off(event: string, fn: Function): void;
+    }
+
+    // ---- music (pure helpers) ----
+    namespace music {
+        function parseChord(text: string, key?: KeyArg | null): Chord | null;
+        function detectChord(keys: number[], key?: KeyArg | null): Chord | null;
+        function parseKey(name: string): Key | null;
     }
 
     // ---- actions ----

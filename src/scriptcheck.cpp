@@ -913,6 +913,304 @@ void runEditChecks(const Check &check, scripting::ScriptHost &host, SongSession 
     run("porydaw.selection.clear()");
 }
 
+// Markers, keys and chords (docs/markers/PLAN.md M14): song.markers(),
+// song.keys(), song.keyAt(), song.markerTickLimit; edit.setMarker /
+// moveMarker / deleteMarker / setKey / deleteKey (one undo entry per
+// transaction, byte-exact undo, song.changed, the marker text rules and the
+// song end throwing and touching nothing, refused outside a transaction);
+// music.parseChord / detectChord / parseKey; every list a real Array; the
+// chord-stamp example stamping the progression as one entry.
+void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSession &session,
+                        QList<Message> &messages, bool haveExamples)
+{
+    SongDocument &doc = session.doc;
+    QUndoStack &undo = *doc.undoStack();
+    const auto run = [&](const QString &code) { return host.evalConsole(code); };
+    const auto yes = [&](const QString &code) { return run(code) == QStringLiteral("true"); };
+    const auto threw = [&](const QString &code, const char *fragment) {
+        messages.clear();
+        return run(code).isNull() &&
+               hasMessage(messages, QStringLiteral("console"), 2, QLatin1String(fragment));
+    };
+    while (undo.canRedo())
+        undo.redo();
+    const QByteArray base = doc.smf().write();
+    const int index0 = undo.index();
+    // Start from a song with no markers or keys of its own.
+    run(QStringLiteral("porydaw.edit.transaction('Clear', function () {"
+                       "  porydaw.song.markers().forEach(function (m) {"
+                       "    porydaw.edit.deleteMarker(m.tick); });"
+                       "  porydaw.song.keys().forEach(function (k) {"
+                       "    porydaw.edit.deleteKey(k.tick); }); })"));
+    const int clean = undo.index();
+    const QByteArray cleanBytes = doc.smf().write();
+    check(yes(QStringLiteral("porydaw.song.markers().length === 0 && "
+                             "porydaw.song.keys().length === 0 && porydaw.song.keyAt(0) === null "
+                             "&& Array.isArray(porydaw.song.markers()) && "
+                             "Array.isArray(porydaw.song.keys())")),
+          "markers: clearing left markers or keys, or the lists are not Arrays");
+    check(yes(QStringLiteral("porydaw.song.markerTickLimit === %1")
+                  .arg(qulonglong(doc.markerTickLimit()))) &&
+              doc.markerTickLimit() >= 600,
+          "markers: song.markerTickLimit is not the document's (or the song is too short)");
+
+    // Outside a transaction: refused.
+    messages.clear();
+    check(run(QStringLiteral("porydaw.edit.setMarker(96, 'Am')")).isNull() &&
+              hasMessage(messages, QStringLiteral("console"), 2,
+                         QStringLiteral("inside porydaw.edit.transaction")) &&
+              undo.index() == clean,
+          "markers: edit.setMarker outside a transaction was not refused");
+
+    // One transaction, one entry; song.changed fires once for it.
+    run(QStringLiteral("var mkFires = 0; var offMk = porydaw.song.on('changed', function (e) {"
+                       "  if (e.origin === 'script') mkFires++; })"));
+    check(yes(QStringLiteral(
+              "porydaw.edit.transaction('Marks', function () {"
+              "  return porydaw.edit.setKey(0, 'A minor') && porydaw.edit.setMarker(96, 'Am7')"
+              "    && porydaw.edit.setMarker(192, ' Verse ') && porydaw.edit.setMarker(288, 'IV')"
+              "    && porydaw.edit.setKey(384, 2, false) && porydaw.edit.setMarker(480, 'V7/C#')"
+              "    && porydaw.edit.setMarker(576, 'N.C.'); })")) &&
+              undo.index() == clean + 1 && undo.text(clean) == QStringLiteral("Marks"),
+          "markers: the setMarker/setKey transaction failed or is not one entry");
+    QApplication::processEvents();
+    check(run(QStringLiteral("offMk(); mkFires")) == QStringLiteral("1"),
+          "markers: song.changed did not fire exactly once for the transaction");
+    run(QStringLiteral(
+        "var M = {}; porydaw.song.markers().forEach(function (m) { M[m.tick] = m; });"
+        "var K = porydaw.song.keys();"));
+    check(
+        yes(QStringLiteral(
+            "var a = M[96].chord; porydaw.song.markers().length === 5 && M[96].text === 'Am7' "
+            "&& a.name === 'Am7' && a.noChord === false && a.root === 9 && a.rootName === 'A' "
+            "&& a.bass === null && a.bassName === null && a.quality === 'm7' "
+            "&& a.pitchClasses.join() === '0,4,7,9' && a.tones.join() === 'A,C,E,G' "
+            "&& a.keys.join() === '57,60,64,67' && a.numeral === 'i7' "
+            "&& Array.isArray(a.pitchClasses) && Array.isArray(a.tones) && Array.isArray(a.keys)")),
+        "markers: the Am7 marker's chord object is wrong");
+    check(yes(QStringLiteral("M[192].text === 'Verse' && M[192].chord === null")),
+          "markers: a plain label is not text with a null chord");
+    check(yes(QStringLiteral("var iv = M[288].chord; iv.name === 'D' && iv.root === 2 && "
+                             "iv.numeral === 'IV' && M[288].text === 'IV'")),
+          "markers: IV in A minor did not resolve to D");
+    check(yes(QStringLiteral("var v = M[480].chord; v.name === 'A7/C#' && v.bass === 1 && "
+                             "v.bassName === 'C#' && v.numeral === 'V7/C#' && v.keys[0] === 37")),
+          "markers: V7/C# in D major did not resolve to A7/C#");
+    check(yes(QStringLiteral("var n = M[576].chord; n.noChord && n.root === null && "
+                             "n.numeral === null && n.pitchClasses.length === 0 && "
+                             "Array.isArray(n.keys) && n.keys.length === 0")),
+          "markers: N.C. is not a no-chord object");
+    check(yes(QStringLiteral(
+              "var k = K[0]; K.length === 2 && Array.isArray(K) && k.tick === 0 && "
+              "k.tonic === 9 && k.tonicName === 'A' && k.minor === true && k.sharps === 0 && "
+              "k.name === 'A minor' && Array.isArray(k.scale) && "
+              "k.scale.join() === '9,11,0,2,4,5,7' && K[1].tick === 384 && "
+              "K[1].name === 'D major' && K[1].sharps === 2")),
+          "markers: song.keys() is wrong");
+    check(yes(QStringLiteral("porydaw.song.keyAt(383).name === 'A minor' && "
+                             "porydaw.song.keyAt(384).name === 'D major' && "
+                             "porydaw.song.keyAt(384).tick === undefined && "
+                             "Array.isArray(porydaw.song.keyAt(0).scale)")),
+          "markers: song.keyAt() is wrong");
+
+    // Validation: thrown, nothing written.
+    const int marked = undo.index();
+    const QByteArray markedBytes = doc.smf().write();
+    const auto refused = [&](const QString &body, const char *fragment, const char *what) {
+        check(
+            threw(QStringLiteral("porydaw.edit.transaction('Bad', function () { %1; })").arg(body),
+                  fragment) &&
+                undo.index() == marked && undo.count() == marked &&
+                doc.smf().write() == markedBytes,
+            what);
+    };
+    refused(QStringLiteral("porydaw.edit.setMarker(100, ':')"), "loop or label marker",
+            "markers: a loop-command label was not refused");
+    refused(QStringLiteral("porydaw.edit.setMarker(100, '  ')"), "needs a name",
+            "markers: an empty label was not refused");
+    refused(QStringLiteral("porydaw.edit.setMarker(100, 'x'.repeat(65))"), "at most 64",
+            "markers: an over-long label was not refused");
+    refused(QStringLiteral("porydaw.edit.setMarker(porydaw.song.markerTickLimit + 1, 'Late')"),
+            "past the end of the song", "markers: a marker past the song end was not refused");
+    refused(QStringLiteral("porydaw.edit.moveMarker(97, 150)"), "no marker at tick 97",
+            "markers: moving a missing marker was not refused");
+    refused(QStringLiteral("porydaw.edit.moveMarker(96, 192)"), "another marker is at tick 192",
+            "markers: moving onto another marker was not refused");
+    refused(QStringLiteral("porydaw.edit.moveMarker(96, porydaw.song.markerTickLimit + 1)"),
+            "past the end of the song", "markers: moving past the song end was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, 9)"), "sharps must be an integer",
+            "markers: sharps 9 was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, 'H minor')"), "not a key name",
+            "markers: a bad key name was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, true)"), "expected sharps",
+            "markers: a boolean key was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(porydaw.song.markerTickLimit + 1, 'C major')"),
+            "past the end of the song", "markers: a key past the song end was not refused");
+
+    // Argument types: text must be a string, minor a boolean.
+    refused(QStringLiteral("porydaw.edit.setMarker(100)"), "expected the marker's text",
+            "markers: setMarker without text was not refused");
+    refused(QStringLiteral("porydaw.edit.setMarker(100, 5)"), "expected the marker's text",
+            "markers: setMarker with a number was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, 2, 'yes')"), "minor must be true or false",
+            "markers: setKey with a non-boolean minor was not refused");
+    check(
+        threw(QStringLiteral("porydaw.music.parseChord()"),
+              "music.parseChord: expected a string") &&
+            threw(QStringLiteral("porydaw.music.parseKey(3)"), "music.parseKey: expected a string"),
+        "markers: music helpers coerced a non-string");
+
+    // A key equal to the one in force is no change at a new tick (A minor
+    // at 0, D major from 384); changing a key event to equal the one before
+    // it is still written.
+    check(yes(QStringLiteral(
+              "porydaw.edit.transaction('Same key', function () {"
+              "  return [porydaw.edit.setKey(200, 'A minor'), porydaw.edit.setKey(500, 2, false),"
+              "    porydaw.edit.setKey(384, 'A minor')].join(); }) === 'false,false,true' && "
+              "porydaw.song.keys().length === 2 && porydaw.song.keys()[1].name === 'A minor'")) &&
+              undo.index() == marked + 1,
+          "markers: a key equal to the one in force was written at a new tick");
+    undo.undo();
+    check(doc.smf().write() == markedBytes, "markers: undoing the key edit did not restore");
+    // A marker and a key past chunk 0's end (a foreign file: chunk 1 runs
+    // longer) rename / change in place; nothing new goes there; no chunk
+    // end moves.
+    check(
+        yes(QStringLiteral(
+            "var L = porydaw.song.markerTickLimit, F = L + 100;"
+            "porydaw.edit.transaction('Foreign', function () {"
+            "  porydaw.edit.setChunkEndTick(1, L + 200);"
+            "  porydaw.edit.insertRawEvent(1, {tick: F, type: 'meta', metaType: 6, text: 'Far'});"
+            "  porydaw.edit.insertRawEvent(1, {tick: F, type: 'meta', metaType: 0x59, blob: [2, "
+            "0]});"
+            "});"
+            "var ends = function () { var e = []; for (var c = 0; c < porydaw.song.chunkCount; c++)"
+            "  e.push(porydaw.song.chunkEndTick(c)); return e.join(); };"
+            "var E0 = ends();"
+            "var fr = porydaw.edit.transaction('Far', function () {"
+            "  return [porydaw.edit.setMarker(F, 'Farther'), porydaw.edit.setKey(F, 'E minor')]"
+            "    .join(); });"
+            "fr === 'true,true' && ends() === E0 && porydaw.song.markerTickLimit === L && "
+            "porydaw.song.markers().some(function (m) { return m.tick === F && "
+            "m.text === 'Farther'; }) && porydaw.song.keyAt(F).name === 'E minor'")),
+        "markers: renaming a marker / changing a key past the song end failed or grew a chunk");
+    check(threw(QStringLiteral("porydaw.edit.transaction('Far2', function () {"
+                               "  porydaw.edit.setKey(F + 1, 'C major'); })"),
+                "past the end of the song") &&
+              threw(QStringLiteral("porydaw.edit.transaction('Far3', function () {"
+                                   "  porydaw.edit.setMarker(F + 1, 'New'); })"),
+                    "past the end of the song"),
+          "markers: a new marker or key past the song end was not refused");
+    undo.undo();
+    undo.undo();
+    check(doc.smf().write() == markedBytes, "markers: undoing the far edits did not restore");
+
+    // Move, rename, delete, key from a key object; returns.
+    check(yes(QStringLiteral(
+              "var r = porydaw.edit.transaction('Edit marks', function () {"
+              "  return [porydaw.edit.moveMarker(96, 120), porydaw.edit.setMarker(192, 'Chorus'),"
+              "    porydaw.edit.setMarker(192, 'Chorus'), porydaw.edit.deleteMarker(288),"
+              "    porydaw.edit.deleteMarker(289), porydaw.edit.deleteKey(384),"
+              "    porydaw.edit.deleteKey(385), porydaw.edit.setKey(0, porydaw.music.parseKey("
+              "'Bb major'))].join(); });"
+              "var N = porydaw.song.markers().map(function (m) { return m.tick + m.text; });"
+              "r === 'true,true,false,true,false,true,false,true' && "
+              "N.join() === '120Am7,192Chorus,480V7/C#,576N.C.' && "
+              "porydaw.song.keys().length === 1 && porydaw.song.keyAt(500).name === 'Bb major' && "
+              "porydaw.song.markers()[0].chord.numeral === 'vii7'")) &&
+              undo.index() == marked + 1,
+          "markers: move/rename/delete/key edits did not land as one entry");
+    undo.undo();
+    check(doc.smf().write() == markedBytes, "markers: undoing the edits did not restore the SMF");
+
+    // A marker on a key change's tick resolves in that key (I at 384 is D).
+    check(
+        yes(QStringLiteral("porydaw.edit.transaction('On key', function () {"
+                           "  porydaw.edit.setMarker(384, 'I'); });"
+                           "porydaw.song.markers().filter(function (m) { return m.tick === 384; })"
+                           "[0].chord.name === 'D'")),
+        "markers: a marker on a key change's tick did not resolve in that key");
+    undo.undo();
+
+    // The example: one entry, the voicings held to the next marker.
+    if (haveExamples) {
+        check(host.plugin(QStringLiteral("chord-stamp")) &&
+                  host.plugin(QStringLiteral("chord-stamp"))->state ==
+                      scripting::PluginState::Loaded &&
+                  host.plugin(QStringLiteral("chord-stamp"))->actions.size() == 1,
+              "markers: chord-stamp did not load with its command");
+        run(QStringLiteral("porydaw.selection.selectTrack(0); porydaw.selection.clearTime()"));
+        const int before = undo.index();
+        messages.clear();
+        check(host.runCommand(QStringLiteral("plugin.chord-stamp.stamp")) &&
+                  undo.index() == before + 1 &&
+                  undo.text(before) == QStringLiteral("Stamp chords") &&
+                  !hasMessage(messages, QStringLiteral("chord-stamp"), 2, QString()),
+              "markers: chord-stamp did not stamp as one undo entry");
+        check(yes(QStringLiteral(
+                  "var s = porydaw.selection.notes(); var at = function (t) {"
+                  "  return s.filter(function (n) { return n.tick === t; }).map(function (n) {"
+                  "    return n.key + ':' + n.len; }).sort().join(); };"
+                  "s.length === 4 + 3 + 5 && at(96) === '57:96,60:96,64:96,67:96' && "
+                  "at(288) === '50:192,54:192,57:192' && "
+                  "at(480) === '37:96,57:96,61:96,64:96,67:96' && at(576) === ''")),
+              "markers: chord-stamp wrote the wrong notes");
+        undo.undo();
+        // Only the regions starting inside a time selection.
+        run(QStringLiteral("porydaw.selection.setTime({start: 200, end: 400})"));
+        check(host.runCommand(QStringLiteral("plugin.chord-stamp.stamp")) &&
+                  yes(QStringLiteral("var s2 = porydaw.selection.notes(); s2.length === 3 && "
+                                     "s2.every(function (n) { return n.tick === 288; })")),
+              "markers: chord-stamp ignored the time selection");
+        undo.undo();
+        run(QStringLiteral("porydaw.selection.clearTime(); porydaw.selection.clear()"));
+    }
+
+    // porydaw.music: pure helpers.
+    check(yes(QStringLiteral(
+              "var m = porydaw.music; var c = m.parseChord('Am7');"
+              "c.name === 'Am7' && c.numeral === null && m.parseChord('IV') === null && "
+              "m.parseChord('Bridge') === null && m.parseChord('Bridge', 'C major') === null && "
+              "m.parseChord('IV', {sharps: -1}).name === 'Bb' && "
+              "m.parseChord('IV', {sharps: -1}).numeral === 'IV' && "
+              "m.parseChord('V', 'A minor').name === 'E' && "
+              "m.parseChord('Am7', porydaw.music.parseKey('C major')).numeral === 'vi7' && "
+              "m.parseChord('i', K[0]).name === 'Am' && m.parseChord('N.C.').noChord")),
+          "markers: music.parseChord is wrong");
+    check(yes(QStringLiteral("var m = porydaw.music; var d = m.detectChord([57, 60, 64]);"
+                             "d.name === 'Am' && d.numeral === null && Array.isArray(d.keys) && "
+                             "m.detectChord([52, 55, 60]).name === 'C/E' && "
+                             "m.detectChord([52, 55, 60]).bass === 4 && "
+                             "m.detectChord([52, 55, 60], 'C major').numeral === 'I/E' && "
+                             "m.detectChord([58, 62, 65], {sharps: 5}).name === 'A#' && "
+                             "m.detectChord([58, 62, 65], 'F major').name === 'Bb' && "
+                             "m.detectChord([60, 64, 67, 69]).name === 'C6' && "
+                             "m.detectChord([57, 60, 64, 67]).name === 'Am7' && "
+                             "m.detectChord([60, 61]) === null && m.detectChord([]) === null")),
+          "markers: music.detectChord is wrong");
+    check(threw(QStringLiteral("porydaw.music.detectChord([60, 200])"), "MIDI keys 0-127") &&
+              threw(QStringLiteral("porydaw.music.detectChord(60)"), "expected an array") &&
+              threw(QStringLiteral("porydaw.music.parseChord('C', {sharps: 12})"),
+                    "a key is {sharps"),
+          "markers: bad music arguments did not throw");
+    check(yes(QStringLiteral(
+              "var m = porydaw.music; m.parseKey('Bb major').sharps === -2 && "
+              "m.parseKey('F# minor').sharps === 3 && m.parseKey('F# minor').minor && "
+              "m.parseKey('Gb major').sharps === -6 && m.parseKey('F# major').sharps === 6 && "
+              "m.parseKey('Am').name === 'A minor' && m.parseKey('a minor').name === 'A minor' && "
+              "m.parseKey('Eb').name === 'Eb major' && m.parseKey('H') === null && "
+              "m.parseKey('C dorian') === null && Array.isArray(m.parseKey('C').scale)")),
+          "markers: music.parseKey is wrong");
+
+    while (undo.index() > clean)
+        undo.undo();
+    check(doc.smf().write() == cleanBytes, "markers: undoing everything did not restore the SMF");
+    if (clean > index0)
+        undo.undo(); // 'Clear' (no entry when there was nothing to clear)
+    check(doc.smf().write() == base && undo.index() == index0,
+          "markers: undoing the clear did not restore the song");
+}
+
 } // namespace
 
 namespace {
@@ -3500,6 +3798,13 @@ void runBundleChecks(const Check &check, scripting::ScriptHost &host, MainWindow
                       .isNull() &&
                   errorLogged("the song is read-only (a song bundle)"),
               "edit.transaction on a bundle tab was allowed");
+        check(run(QStringLiteral("porydaw.edit.transaction('L', function () { "
+                                 "porydaw.edit.setMarker(0, 'Intro'); })"))
+                      .isNull() &&
+                  errorLogged("the song is read-only (a song bundle)") &&
+                  run(QStringLiteral("porydaw.song.markers().length >= 0")) ==
+                      QStringLiteral("true"),
+              "edit.setMarker on a bundle tab was allowed, or song.markers() failed there");
         check(run(QStringLiteral("porydaw.storage.song.set('k', 1)")).isNull() &&
                   errorLogged("storage.song.set: the song is a read-only song bundle") &&
                   run(QStringLiteral("porydaw.storage.song.remove('k')")).isNull() &&
@@ -3709,6 +4014,7 @@ bool MainWindow::runScriptHostCheck(const QString &pluginsDir, const QString &pr
         expectedIds.append(QStringLiteral("scale-snap"));
         expectedIds.append(QStringLiteral("arpeggiate"));
         expectedIds.append(QStringLiteral("midi-monitor"));
+        expectedIds.append(QStringLiteral("chord-stamp"));
         expectedIds.sort();
         // The Phase 3 examples each open a dock in activate().
         for (const char *id : {"vu-meter", "spectrum", "dancer"}) {
@@ -3763,6 +4069,13 @@ bool MainWindow::runScriptHostCheck(const QString &pluginsDir, const QString &pr
             check(!hasMessage(messages, QStringLiteral("arpeggiate"), 1, QStringLiteral("already")),
                   "the arpeggiate default shortcut collides with a shipped binding");
             exampleCommands += arp ? int(arp->actions.size()) : 0;
+            // Chord Stamp: one global command and its Plugins-menu entry.
+            const scripting::Plugin *stamp = host.plugin(QStringLiteral("chord-stamp"));
+            check(stamp && stamp->state == scripting::PluginState::Loaded &&
+                      stamp->actions.size() == 1 &&
+                      findChild<QMenu *>(QStringLiteral("plugin.chord-stamp.menu")),
+                  "chord-stamp did not load with its command and menu");
+            exampleCommands += stamp ? int(stamp->actions.size()) : 0;
             QMenu *pluginsMenu = findChild<QMenu *>(QStringLiteral("pluginsMenu"));
             check(pluginsMenu && pluginsMenu->menuAction()->isVisible(),
                   "the Plugins menu is hidden although plugins filled it");
@@ -4044,6 +4357,7 @@ bool MainWindow::runScriptHostCheck(const QString &pluginsDir, const QString &pr
                       .contains("history"),
               "song.changed listener did not fire on undo with origin 'history'");
         runEditChecks(check, host, *m_active, messages, haveExamples);
+        runMarkerApiChecks(check, host, *m_active, messages, haveExamples);
         // Transport through the bindings.
         if (m_audioOk) {
             // Before the song has played, cpu() has no peak (the idle

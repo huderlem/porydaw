@@ -475,7 +475,8 @@ class SongDocument : public QObject
     // its own end and the seq chunk's (MergeEvents), so the built song would
     // get a longer final wait — a marker must never change the build.
     // markerTickLimit is chunk 0's end (where setMarker writes); setMarker
-    // refuses ticks above it, moveMarker ticks above a moved marker's own
+    // refuses to add a marker above it (renaming one already there is
+    // fine: it grows nothing), moveMarker ticks above a moved marker's own
     // chunk end.
     static constexpr int kMarkerTextMax = 64;
     uint64_t markerTickLimit() const;

@@ -39,6 +39,7 @@ Porydaw has a bunch of example plugins in its  [`plugins/examples`](https://gith
 | Range Tools | right-click a time selection: duplicate it after itself, echo it with fading copies, reverse its notes |
 | Scale Guide | shades the piano-roll rows outside the selected scale |
 | Project Tools | **Plugins → Project Tools**: registers every song whose registration files miss a line, and applies one envelope to all sample voices of the song's voicegroup |
+| Chord Stamp | **Plugins → Chord Stamp**: writes the song's [chord markers](main-window.md#chord-markers) into the selected track, each chord held until the next marker (with a time selection, only the chord markers that start inside it, each still held to the next marker) |
 
 ## Shortcuts, menus and panels
 

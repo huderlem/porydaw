@@ -275,6 +275,18 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   transaction (`SongDocument::beginEditGroup/endEditGroup`); a script
   error, a foreign edit while it is open, or a watchdog interrupt rolls
   the whole transaction back and leaves neither an undo nor a redo entry.
+  Markers, keys and chords (docs/markers/PLAN.md M14): `song.markers()` →
+  `[{tick, text, chord}]` (chord null for a plain label, else the label resolved
+  in the key in force there: `{name, noChord, root, rootName, bass, bassName,
+  quality, pitchClasses, tones, keys (the audition voicing), numeral}`),
+  `song.keys()` / `song.keyAt(tick)` (`{tonic, tonicName, minor, sharps, name,
+  scale}`), `song.markerTickLimit`; `edit.setMarker/moveMarker/deleteMarker/
+  setKey/deleteKey` (the marker text rules and the song end throw for a new
+  marker or key; one already past the end renames / changes in place; a new key
+  equal to the key in force is no change); the pure
+  `porydaw.music.parseChord/detectChord/parseKey`. The bundled
+  `plugins/examples/chord-stamp` writes each chord marker's voicing into the
+  selected track across its region.
 - **Center — Arrangement + Piano roll:** track headers (≤ 16 tracks; name, instrument,
   mute/solo, volume/pan mini-controls) beside a shared-timeline piano roll. Selected
   track is editable; other tracks ghosted. `M`/`S` (rebindable) toggle mute/solo over
@@ -731,6 +743,38 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   changes, so playhead frames inside one region repaint nothing. The marker strip's
   visibility doesn't affect it. Grid rows are never tinted. `--markercheck` covers
   it; themecheck the inks.
+- **Marker from selection** (docs/markers/PLAN.md M13): the note menu's Add Marker
+  from Selection (enabled on editable songs) and `markers.add_from_selection`
+  (Markers category, unbound) open the strip's inline editor at the earliest
+  selected note's start tick, exactly (no snap; clamped to `markerTickLimit`),
+  showing the strip if hidden; a marker already there opens for rename. The editor
+  is prefilled with the chord the selected notes spell (`chord::detectChord`,
+  spelled in the key in force there) and the text is selected, so Return writes it
+  (the unchanged-text rule compares against the text as opened before the prefill)
+  and typing replaces it. Only Return writes the prefill as offered: Escape, or a
+  focus-out (a click elsewhere, a window switch) with it untouched, writes nothing,
+  neither a new marker nor a rename; an edited prefill commits on focus-out like any
+  typed text. No chord,
+  or a selected track whose voice there is a drum kit, noise or fixed-pitch sample
+  (`SongView::trackPitchedAt`, the guide's test): an empty editor. Detection: the
+  distinct pitch classes, each tried as the root against every quality the parser
+  reads back from its own canonical suffix (so the name always parses back equal;
+  qualities with two tones on one pitch class, like `m#9`, are left out); a lowest
+  key other than the root is a slash bass. The cheapest reading wins: a triad 0,
+  sixths/sevenths/add9 about 10–15 more each, sus +20 (+30 with a major 7th), an
+  everyday altered 5th
+  (dim, half-dim, dim7, aug) +10 and any other +30, natural 11/13 +15, altered
+  tensions +25; a 3rd/5th/6th/7th in the bass +20, a 9th/11th/13th or a note outside
+  the chord in the bass (`F/G`, the rest a whole chord) +40, but a plain major or
+  minor triad over an outside bass (a pedal: `G B D` over C = G/C, not Cmaj7sus2)
+  +35, still dearer than a 7th in the bass (`Dm7/C`, not Dm/C); a left-out perfect 5th
+  (only under a dominant or major 7th with a major third, or a minor 7th with a minor
+  third: `C E Bb` = C7, `C Eb Bb` = Cm7) +10; 60 or more is no chord (`C C# E`,
+  `C# C E Bb`, `F# C E B` read as nothing). Ties: the root nearer the bottom, then fewer tones. So inversions read as
+  slash chords (`E G C` = C/E, not Em#5), the bass picks C6 vs Am7 and Csus2 vs
+  Gsus4, dim7 and aug take the lowest key as root; one pitch class, more than 7, a
+  dyad other than root + 5th (`C5`, root lowest), and clusters are no chord. A
+  chord-tone bass is spelled from the root (C#/E#).
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
   (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle),
   plus the song's Key (the tick-0 Key Signature, None or one of the 30
