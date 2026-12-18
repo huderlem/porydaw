@@ -105,6 +105,9 @@ struct TimelineSurfaces {
     // while it shows, so the playhead (its triangle included) starts below
     // it, as below the ruler when it is hidden.
     CachedTimelineBand cpuStrip;
+    // The marker strip (docs/markers/PLAN.md M4), directly under the ruler
+    // and above the CPU profile strip: part of the header the same way.
+    CachedTimelineBand markerStrip;
 };
 
 } // namespace songview

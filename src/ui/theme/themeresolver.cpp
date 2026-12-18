@@ -613,6 +613,12 @@ Theme derive(const QColor &primary, const QColor &accent)
     theme.color(Role::song_view_automation_default_curve) = selectionBackground;
     theme.color(Role::song_view_automation_tempo_curve) = accent;
     theme.color(Role::song_view_file_event_marker) = outline;
+    // Marker bands: the chrome a step further from the window surface, so
+    // a labelled region reads apart from the unlabelled chrome; their edges
+    // in the muted text ink, which reads on it.
+    theme.color(Role::song_view_marker_band) =
+        shiftOklabLightness(chromeBackground, direction * 0.06);
+    theme.color(Role::song_view_marker_edge) = disabledText;
     theme.color(Role::song_view_add_automation_lane_action) = disabledText;
 
     // The Sample Editor waveform is a one-pixel trace on the item surface, so

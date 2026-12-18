@@ -8594,6 +8594,660 @@ class CpuProfileStrip : public TimelineSurface
     SongView *m_sv;
 };
 
+// ---------------------------------------------------------------- MarkerStrip
+
+// The song's markers (docs/markers/PLAN.md M4, M5) as labelled regions in a
+// row directly under the ruler: each marker's band runs from its tick to the
+// next marker's (the last one to the song end) with its label elided to
+// fit, stuck to the timeline's left edge while the band starts off-screen;
+// a band too narrow for any text keeps only its left edge. Its own widget
+// like the CPU profile strip, so none of the ruler's hit zones move.
+//
+// Editing: double-click a label (or an edge) to rename, anywhere else to add
+// a marker at the snapped grid line; drag an edge to move (snapped, Alt =
+// clock grid); right-click for Add / Rename / Delete / Select region / Hide.
+// A click focuses a marker (the strip takes keyboard focus): F2 renames it,
+// the roll's Delete binding deletes it, other keys reach the roll's editor
+// commands. Every write goes through SongView::commitMarkerText or the
+// document's marker edits — one undo step each.
+class MarkerStrip : public TimelineSurface
+{
+  public:
+    explicit MarkerStrip(SongView *sv) : TimelineSurface(sv), m_sv(sv)
+    {
+        setObjectName(QStringLiteral("markerStrip")); // findChild for tests
+        setFixedHeight(QFontMetrics(labelFont()).height() + lyt::space(Space::One));
+        setMouseTracking(true);
+        // No click focus: the roll keeps the keyboard (copy/paste, Select
+        // All, transpose...) unless a marker is focused (focusMarker).
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+    ~MarkerStrip() override
+    {
+        // A focused editor's teardown focus-out must not commit into a
+        // half-destroyed view.
+        if (m_editor)
+            m_editor->blockSignals(true);
+    }
+
+    QFont labelFont() const { return typography::caption(font()); }
+
+    bool editable() const
+    {
+        const SongDocument *doc = m_sv->document();
+        return doc && !doc->isLocked() && m_sv->timeline();
+    }
+
+    // The layout paint and hit-testing share (SongView::markerBands): the
+    // document's markers, with the one being dragged at its live tick.
+    std::vector<MarkerBand> bands() const
+    {
+        if (!m_sv->timeline())
+            return {};
+        // Paint and every hover ask: reuse the layout while nothing it
+        // depends on moved.
+        const LayoutKey key{m_markersVersion,
+                            m_sv->contentX(0.0),
+                            m_sv->pxPerTick(),
+                            width(),
+                            height(),
+                            devicePixelRatioF(),
+                            m_sv->markerSongEndTick(),
+                            m_dragging,
+                            m_dragFrom,
+                            m_dragTick,
+                            font()};
+        if (m_layoutValid && key == m_layoutKey)
+            return m_layout;
+        m_layout = computeBands();
+        m_layoutKey = key;
+        m_layoutValid = true;
+        return m_layout;
+    }
+
+    std::vector<MarkerBand> computeBands() const
+    {
+        std::vector<MarkerBand> out;
+        std::vector<std::pair<uint64_t, QString>> marks;
+        for (const DocMarker &marker : m_sv->markers()) {
+            const uint64_t tick =
+                m_dragging && marker.tick == m_dragFrom ? m_dragTick : marker.tick;
+            marks.push_back({tick, marker.text});
+        }
+        std::stable_sort(marks.begin(), marks.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+        const qreal dpr = devicePixelRatioF();
+        const uint64_t songEnd = m_sv->markerSongEndTick();
+        const QFontMetricsF fm(labelFont());
+        const qreal inset = lyt::space(Space::One);
+        const QString ellipsis(QChar(0x2026));
+        for (size_t i = 0; i < marks.size(); i++) {
+            MarkerBand band;
+            band.tick = marks[i].first;
+            const bool last = i + 1 == marks.size();
+            band.endTick = last ? std::max(songEnd, band.tick) : marks[i + 1].first;
+            band.x0 = m_sv->displayX(double(band.tick), kGutterW, dpr);
+            band.x1 = m_sv->displayX(double(band.endTick), kGutterW, dpr);
+            band.text = marks[i].second;
+            out.push_back(band);
+            // Off-screen bands keep their edges but skip the text work.
+            if ((!last && band.x1 <= kGutterW) || band.x0 >= width())
+                continue;
+            MarkerBand &laid = out.back();
+            // The label sticks to the timeline's left edge while the band
+            // starts off-screen; the last one may run past the song end.
+            const qreal left = std::max(band.x0, qreal(kGutterW)) + inset;
+            const qreal right = (last ? qreal(width()) : band.x1) - inset;
+            QString shown = band.text;
+            for (QChar &c : shown) {
+                if (c.unicode() < 0x20 || (c.unicode() >= 0x7F && c.unicode() < 0xA0))
+                    c = QLatin1Char(' '); // a foreign file's control bytes
+            }
+            if (!shown.isEmpty() &&
+                right - left >= fm.horizontalAdvance(shown.left(1) + ellipsis)) {
+                const QString elided = fm.elidedText(shown, Qt::ElideRight, right - left);
+                if (!elided.isEmpty() && elided != ellipsis) {
+                    laid.label = elided;
+                    laid.labelRect = QRectF(left, 0, fm.horizontalAdvance(elided), height());
+                }
+            }
+        }
+        return out;
+    }
+
+    // Opens the inline editor on the marker at tick, or a new one there.
+    void beginEdit(uint64_t tick)
+    {
+        SongDocument *doc = m_sv->document();
+        if (!editable() || !doc)
+            return;
+        m_dragging = false;
+        if (!m_editor) {
+            m_editor = new QLineEdit(this);
+            m_editor->setObjectName(QStringLiteral("markerEditor"));
+            m_editor->setFrame(false);
+            m_editor->setMaxLength(SongDocument::kMarkerTextMax);
+            m_editor->setPlaceholderText(SongView::tr("Marker name"));
+            m_editor->installEventFilter(this);
+            connect(m_editor, &QLineEdit::editingFinished, this,
+                    [this] { finishEdit(true, false); });
+        }
+        DocMarker existing;
+        m_editNew = !doc->findMarker(tick, &existing);
+        if (m_editNew && tick > doc->markerTickLimit()) {
+            // Past the song end a marker would lengthen the built song.
+            m_sv->announce(SongView::tr("Markers can't go past the end of the song."));
+            return;
+        }
+        m_editTick = tick;
+        m_focusTick = tick;
+        m_hasFocusMarker = !m_editNew;
+        m_editor->setFont(labelFont());
+        m_editor->setText(m_editNew ? QString() : existing.text);
+        // As shown (the editor truncates a foreign over-long name): leaving
+        // it untouched must not rewrite the marker.
+        m_editOriginal = m_editor->text();
+        placeEditor();
+        m_editor->show();
+        m_editor->setFocus();
+        m_editor->selectAll();
+        invalidateContent();
+    }
+
+    void cancelEdit() { finishEdit(false, false); }
+    bool editing() const { return m_editor && !m_editor->isHidden(); }
+    QLineEdit *editor() const { return m_editor; }
+
+    // A new song or document: nothing of the old one's gestures survives.
+    void songChanged()
+    {
+        cancelEdit();
+        m_dragging = false;
+        m_hasFocusMarker = false;
+        invalidateContent();
+    }
+
+    // The document's markers changed: a focus on a marker that is gone
+    // lapses.
+    void markersChanged()
+    {
+        m_markersVersion++;
+        if (m_hasFocusMarker && !markerAt(m_focusTick))
+            m_hasFocusMarker = false;
+        invalidateContent();
+    }
+
+    // Scroll, zoom or size changed: an open editor follows its marker.
+    void viewChanged()
+    {
+        if (editing())
+            placeEditor();
+    }
+
+    // An edge drag is live; the playhead follow-scroll pauses meanwhile.
+    bool gestureActive() const { return m_dragging; }
+
+    bool hasFocusMarker() const { return m_hasFocusMarker; }
+    uint64_t focusTick() const { return m_focusTick; }
+
+  protected:
+    void paintContent(QPainter &p) override
+    {
+        const qreal dpr = p.device()->devicePixelRatioF();
+        const QColor chrome = themes::color(themes::Role::song_view_timeline_chrome_background);
+        p.fillRect(rect(), chrome);
+        const qreal px = lyt::singlePixel();
+        p.setPen(QPen(themes::color(themes::Role::song_view_separator), px));
+        p.drawLine(0, rect().bottom(), width(), rect().bottom());
+
+        const auto inset = lyt::space(Space::Two);
+        p.setFont(beatRulerFont(font()));
+        p.setPen(themes::color(themes::Role::song_view_secondary_text));
+        p.drawText(QRect(0, 0, kGutterW - inset, height()), Qt::AlignVCenter | Qt::AlignRight,
+                   SongView::tr("Markers"));
+        if (!m_sv->timeline())
+            return;
+
+        const QRect area(kGutterW, 0, width() - kGutterW, height());
+        p.setClipRect(area, Qt::IntersectClip);
+        drawPreRoll(p, m_sv, area, kGutterW, chrome);
+        const std::vector<MarkerBand> layout = bands();
+        const qreal bandBottom = height() - px;
+        const QColor bandFill = themes::color(themes::Role::song_view_marker_band);
+        for (const MarkerBand &band : layout) {
+            if (band.x1 > band.x0)
+                p.fillRect(QRectF(band.x0, 0, band.x1 - band.x0, bandBottom), bandFill);
+        }
+        drawOverlays(p, m_sv, area, kGutterW, false, false);
+
+        const QColor edge = themes::color(themes::Role::song_view_marker_edge);
+        const bool showFocus = m_hasFocusMarker && hasFocus() && !m_dragging;
+        for (const MarkerBand &band : layout) {
+            const bool focused = showFocus && band.tick == m_focusTick;
+            const bool dragged = m_dragging && band.tick == m_dragTick;
+            const qreal w = (focused || dragged) ? 2 * px : px;
+            p.fillRect(QRectF(band.x0, 0, w, bandBottom), edge);
+            if (focused) {
+                const qreal right = std::max(band.x1, band.labelRect.right() + px);
+                p.setPen(QPen(themes::color(themes::Role::song_view_selection_edge), px));
+                p.setBrush(Qt::NoBrush);
+                p.drawRect(QRectF(band.x0 + px / 2, px / 2, right - band.x0 - px, bandBottom - px));
+            }
+        }
+        // A new marker being named: its edge, dashed, where it will land.
+        if (editing() && m_editNew) {
+            QPen pen(edge, px);
+            pen.setStyle(Qt::DashLine);
+            p.setPen(pen);
+            const qreal x = m_sv->displayX(double(m_editTick), kGutterW, dpr);
+            p.drawLine(QLineF(x, 0, x, bandBottom));
+        }
+        p.setFont(labelFont());
+        p.setPen(themes::color(themes::Role::song_view_primary_text));
+        for (const MarkerBand &band : layout) {
+            if (!band.label.isEmpty())
+                p.drawText(band.labelRect, Qt::AlignVCenter | Qt::AlignLeft, band.label);
+        }
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton || !m_sv->timeline() ||
+            event->position().x() < kGutterW)
+            return;
+        const std::vector<MarkerBand> layout = bands();
+        const int edge = hitEdge(layout, event->position());
+        if (edge >= 0 && editable()) {
+            m_dragging = true;
+            m_dragStarted = false;
+            m_dragFrom = layout[size_t(edge)].tick;
+            m_dragTick = m_dragFrom;
+            m_pressPos = event->position();
+            focusMarker(m_dragFrom);
+            return;
+        }
+        const int band = edge >= 0 ? edge : bandAt(layout, event->position());
+        if (band >= 0) {
+            focusMarker(layout[size_t(band)].tick);
+        } else {
+            if (m_hasFocusMarker) {
+                m_hasFocusMarker = false;
+                invalidateContent();
+            }
+            m_sv->focusContent();
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        if (m_dragging) {
+            if (!m_dragStarted &&
+                (event->position().toPoint() - m_pressPos.toPoint()).manhattanLength() <
+                    QApplication::startDragDistance())
+                return;
+            m_dragStarted = true;
+            uint64_t tick = m_sv->snapTick(
+                m_sv->tickAtContentX(std::max(qreal(kGutterW), event->position().x()) - kGutterW),
+                event->modifiers() & Qt::AltModifier);
+            // Never past the song end, never onto another marker (M2): the
+            // preview holds its last free tick, so the release always lands.
+            if (const SongDocument *doc = m_sv->document())
+                tick = std::min(tick, doc->markerTickLimit());
+            if (tick != m_dragTick && (tick == m_dragFrom || !markerAt(tick))) {
+                m_dragTick = tick;
+                invalidateContent();
+            }
+            return;
+        }
+        const std::vector<MarkerBand> layout = bands();
+        const bool overEdge = editable() && hitEdge(layout, event->position()) >= 0;
+        setCursor(overEdge ? Qt::SplitHCursor : Qt::ArrowCursor);
+        const QString tip = toolTipAt(layout, event->position());
+        if (tip.isEmpty())
+            QToolTip::hideText();
+        else
+            QToolTip::showText(event->globalPosition().toPoint(), tip, this);
+    }
+
+    void leaveEvent(QEvent *) override { QToolTip::hideText(); }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() != Qt::LeftButton || !m_dragging)
+            return;
+        m_dragging = false;
+        const uint64_t from = m_dragFrom;
+        const uint64_t to = m_dragTick;
+        if (to != from) {
+            m_focusTick = to;
+            if (SongDocument *doc = m_sv->document())
+                doc->moveMarker(from, to);
+        }
+        invalidateContent();
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        // The first press armed a drag; the editor takes over.
+        m_dragging = false;
+        if (event->button() != Qt::LeftButton || !editable() || event->position().x() < kGutterW)
+            return;
+        const std::vector<MarkerBand> layout = bands();
+        int hit = hitEdge(layout, event->position());
+        if (hit < 0) {
+            for (size_t i = 0; i < layout.size(); i++) {
+                if (!layout[i].label.isEmpty() && layout[i].labelRect.contains(event->position()))
+                    hit = int(i);
+            }
+        }
+        if (hit >= 0) {
+            beginEdit(layout[size_t(hit)].tick);
+            return;
+        }
+        beginEdit(snappedTickAt(event));
+    }
+
+    void contextMenuEvent(QContextMenuEvent *event) override
+    {
+        if (!m_sv->timeline())
+            return;
+        // A right-click with the left button still down is a drag cancel.
+        if (QApplication::mouseButtons() & Qt::LeftButton) {
+            m_dragging = false;
+            invalidateContent();
+            return;
+        }
+        SongDocument *doc = m_sv->document();
+        const bool canEdit = editable();
+        const QPointF pos = event->pos();
+        const bool onTimeline = pos.x() >= kGutterW;
+        const std::vector<MarkerBand> layout = bands();
+        int hit = onTimeline ? hitEdge(layout, pos) : -1;
+        if (hit < 0 && onTimeline)
+            hit = bandAt(layout, pos);
+        const uint64_t addTick =
+            onTimeline ? m_sv->snapTick(m_sv->tickAtContentX(pos.x() - kGutterW)) : 0;
+
+        QMenu menu(this);
+        menu.setObjectName(QStringLiteral("markerStripMenu"));
+        QAction *add = nullptr;
+        if (onTimeline && canEdit) {
+            add = menu.addAction(SongView::tr("Add marker here…"));
+            add->setEnabled(!markerAt(addTick) && doc && addTick <= doc->markerTickLimit());
+        }
+        QAction *rename = nullptr;
+        QAction *remove = nullptr;
+        QAction *select = nullptr;
+        uint64_t hitTick = 0;
+        if (hit >= 0) {
+            hitTick = layout[size_t(hit)].tick;
+            focusMarker(hitTick);
+            QString name = layout[size_t(hit)].text;
+            if (name.size() > 24)
+                name = name.left(23) + QChar(0x2026);
+            if (!menu.isEmpty())
+                menu.addSeparator();
+            if (canEdit) {
+                rename = menu.addAction(SongView::tr("Rename \u201C%1\u201D…").arg(name));
+                remove = menu.addAction(SongView::tr("Delete \u201C%1\u201D").arg(name));
+            }
+            select = menu.addAction(SongView::tr("Select region"));
+        }
+        if (!menu.isEmpty())
+            menu.addSeparator();
+        QAction *hide = menu.addAction(SongView::tr("Hide Markers"));
+        QAction *chosen = menu.exec(event->globalPos());
+        if (!chosen)
+            return;
+        if (chosen == add)
+            beginEdit(addTick);
+        else if (chosen == rename)
+            beginEdit(hitTick);
+        else if (chosen == remove && doc)
+            doc->deleteMarker(hitTick);
+        else if (chosen == select)
+            m_sv->selectMarkerRegion(hitTick);
+        else if (chosen == hide)
+            emit m_sv->markersVisibilityRequested(false);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        const auto &keys = keymap::Registry::instance();
+        if (m_hasFocusMarker && editable()) {
+            if (event->key() == Qt::Key_F2 && event->modifiers() == Qt::NoModifier) {
+                beginEdit(m_focusTick);
+                event->accept();
+                return;
+            }
+            if (keys.matches(event, QStringLiteral("roll.delete"))) {
+                const uint64_t tick = m_focusTick;
+                m_hasFocusMarker = false;
+                if (SongDocument *doc = m_sv->document())
+                    doc->deleteMarker(tick);
+                invalidateContent();
+                m_sv->focusContent();
+                event->accept();
+                return;
+            }
+        }
+        if (m_hasFocusMarker && event->key() == Qt::Key_Escape) {
+            m_hasFocusMarker = false;
+            invalidateContent();
+            m_sv->focusContent();
+            event->accept();
+            return;
+        }
+        // Anything else is the roll's (copy/paste, transpose, M/S/V...):
+        // the keyboard goes back to it, this key included.
+        m_hasFocusMarker = false;
+        invalidateContent();
+        m_sv->focusContent();
+        QWidget *content = QApplication::focusWidget();
+        if (content && content != this)
+            QCoreApplication::sendEvent(content, event);
+        else
+            QWidget::keyPressEvent(event);
+    }
+
+    void keyReleaseEvent(QKeyEvent *event) override
+    {
+        if (!m_sv->handleEditKeyRelease(event))
+            QWidget::keyReleaseEvent(event);
+    }
+
+    void focusInEvent(QFocusEvent *event) override
+    {
+        QWidget::focusInEvent(event);
+        invalidateContent();
+    }
+
+    void focusOutEvent(QFocusEvent *event) override
+    {
+        QWidget::focusOutEvent(event);
+        invalidateContent();
+    }
+
+    void wheelEvent(QWheelEvent *event) override
+    {
+        event->setAccepted(m_sv->applyWheel(event, kGutterW, SongView::WheelPan::Roll));
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_editor && event->type() == QEvent::KeyPress) {
+            auto *keyEvent = static_cast<QKeyEvent *>(event);
+            if (keyEvent->key() == Qt::Key_Escape) {
+                finishEdit(false, true);
+                return true;
+            }
+            if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
+                finishEdit(true, true);
+                return true;
+            }
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+  private:
+    bool markerAt(uint64_t tick) const
+    {
+        for (const DocMarker &marker : m_sv->markers()) {
+            if (marker.tick == tick)
+                return true;
+        }
+        return false;
+    }
+
+    uint64_t snappedTickAt(const QMouseEvent *event) const
+    {
+        return m_sv->snapTick(m_sv->tickAtContentX(event->position().x() - kGutterW),
+                              event->modifiers() & Qt::AltModifier);
+    }
+
+    // The band whose left edge is within reach of pos (the nearest), -1
+    // for none.
+    int hitEdge(const std::vector<MarkerBand> &layout, QPointF pos) const
+    {
+        if (pos.x() < kGutterW)
+            return -1;
+        const qreal reach = lyt::space(Space::One) + lyt::singlePixel();
+        int best = -1;
+        qreal bestDistance = reach;
+        for (size_t i = 0; i < layout.size(); i++) {
+            const qreal distance = std::abs(layout[i].x0 - pos.x());
+            if (distance <= bestDistance) {
+                best = int(i);
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
+    // The band (region or its label) under pos, -1 for none.
+    int bandAt(const std::vector<MarkerBand> &layout, QPointF pos) const
+    {
+        if (pos.x() < kGutterW)
+            return -1;
+        for (size_t i = layout.size(); i-- > 0;) {
+            const MarkerBand &band = layout[i];
+            if ((pos.x() >= band.x0 && pos.x() < band.x1) ||
+                (!band.label.isEmpty() && band.labelRect.contains(pos)))
+                return int(i);
+        }
+        return -1;
+    }
+
+    QString toolTipAt(const std::vector<MarkerBand> &layout, QPointF pos) const
+    {
+        if (pos.x() < kGutterW) {
+            return editable() ? SongView::tr("Markers: double-click to add one · drag an edge to "
+                                             "move it · right-click for more")
+                              : QString();
+        }
+        const int band = bandAt(layout, pos);
+        if (band < 0)
+            return QString();
+        // The full name where the strip could not show it.
+        const MarkerBand &b = layout[size_t(band)];
+        return b.label == b.text ? QString() : b.text;
+    }
+
+    void focusMarker(uint64_t tick)
+    {
+        m_focusTick = tick;
+        m_hasFocusMarker = true;
+        setFocus(Qt::MouseFocusReason);
+        invalidateContent();
+    }
+
+    void placeEditor()
+    {
+        if (!m_editor)
+            return;
+        const QFontMetrics fm(labelFont());
+        const int inset = lyt::space(Space::One);
+        const int avail = std::max(1, width() - kGutterW);
+        const int w = std::min(
+            avail, std::max(lyt::fontPx(12), fm.horizontalAdvance(m_editor->text()) + 4 * inset));
+        const qreal x = m_sv->displayX(double(m_editTick), kGutterW, devicePixelRatioF());
+        const int left = std::clamp(int(std::round(x)), kGutterW, std::max(kGutterW, width() - w));
+        m_editor->setGeometry(left, 0, w, height() - lyt::singlePixel());
+    }
+
+    void finishEdit(bool commit, bool restoreFocus)
+    {
+        // isHidden, not isVisible: offscreen harnesses never show the view.
+        // m_finishing blocks the editingFinished that hide()'s focus-out
+        // re-emits.
+        if (!m_editor || m_editor->isHidden() || m_finishing)
+            return;
+        m_finishing = true;
+        const QString text = m_editor->text();
+        const uint64_t tick = m_editTick;
+        m_editor->hide();
+        m_finishing = false;
+        // Untouched text writes nothing: a foreign marker the editor shows
+        // truncated (or with control bytes it refuses) must not be rewritten
+        // by a click elsewhere.
+        if (commit && text != m_editOriginal && m_sv->commitMarkerText(tick, text) &&
+            !text.trimmed().isEmpty()) {
+            m_focusTick = tick;
+            m_hasFocusMarker = markerAt(tick);
+        }
+        if (restoreFocus) {
+            // The marker keeps the keyboard if there is one; otherwise the
+            // roll gets it back.
+            if (m_hasFocusMarker && markerAt(m_focusTick))
+                setFocus(Qt::OtherFocusReason);
+            else
+                m_sv->focusContent();
+        }
+        invalidateContent();
+    }
+
+    SongView *m_sv;
+    QLineEdit *m_editor = nullptr;
+    bool m_finishing = false;
+    bool m_editNew = false;  // the editor names a marker not yet in the song
+    uint64_t m_editTick = 0; // where the editor's marker is (or will be)
+    QString m_editOriginal;  // the editor's text as opened
+    bool m_hasFocusMarker = false;
+    uint64_t m_focusTick = 0; // the marker F2/Delete act on (with m_hasFocusMarker)
+    bool m_dragging = false;  // left press on an edge: a move, committed on release
+    bool m_dragStarted = false;
+    uint64_t m_dragFrom = 0;
+    uint64_t m_dragTick = 0;
+    QPointF m_pressPos;
+
+    // bands()' cache: everything the layout reads.
+    struct LayoutKey {
+        uint64_t markersVersion;
+        qreal origin;
+        double pxPerTick;
+        int width;
+        int height;
+        qreal dpr;
+        uint64_t songEnd;
+        bool dragging;
+        uint64_t dragFrom;
+        uint64_t dragTick;
+        QFont font;
+        bool operator==(const LayoutKey &o) const
+        {
+            return markersVersion == o.markersVersion && origin == o.origin &&
+                   pxPerTick == o.pxPerTick && width == o.width && height == o.height &&
+                   dpr == o.dpr && songEnd == o.songEnd && dragging == o.dragging &&
+                   dragFrom == o.dragFrom && dragTick == o.dragTick && font == o.font;
+        }
+    };
+    uint64_t m_markersVersion = 0; // bumped by markersChanged
+    mutable bool m_layoutValid = false;
+    mutable LayoutKey m_layoutKey{};
+    mutable std::vector<MarkerBand> m_layout;
+};
+
 // ---------------------------------------------------------- VoicePickerDialog
 
 // Modal instrument picker (SPEC §4.2): the voicegroup's 128 entries, the same
@@ -9285,8 +9939,9 @@ using namespace songview;
 songview::TimelineSurfaces SongView::timelineSurfaces() noexcept
 {
     return {
-        {*m_ruler, kGutterW}, {*m_roll, kKeyboardW}, {*m_velocityLane, kGutterW},
-        {*m_lanes, kGutterW}, {*m_strip, kGutterW},  {*m_cpuStrip, kGutterW},
+        {*m_ruler, kGutterW},       {*m_roll, kKeyboardW}, {*m_velocityLane, kGutterW},
+        {*m_lanes, kGutterW},       {*m_strip, kGutterW},  {*m_cpuStrip, kGutterW},
+        {*m_markerStrip, kGutterW},
     };
 }
 
@@ -9307,6 +9962,8 @@ SongView::SongView(QWidget *parent) : QWidget(parent)
 
     m_ruler = new TimeRuler(this);
     vbox->addWidget(m_ruler);
+    m_markerStrip = new MarkerStrip(this); // View → Markers is on by default
+    vbox->addWidget(m_markerStrip);
     m_cpuStrip = new CpuProfileStrip(this);
     m_cpuStrip->hide(); // View → CPU Profile is off by default
     vbox->addWidget(m_cpuStrip);
@@ -9471,6 +10128,8 @@ void SongView::setSong(const MidiTimeline *timeline, const LoadedVoiceGroup *voi
         }
     }
     m_trackSelMask = 1u << m_selectedTrack;
+    m_markerStrip->songChanged();
+    refreshMarkers();
 
     rebuildAfterSongChange();
 }
@@ -9502,6 +10161,7 @@ void SongView::updateSong(const MidiTimeline *timeline)
     m_timeline = timeline;
     m_model = timeline ? buildSongViewModel(*timeline) : SongViewModel();
     mergeEmptyLanes();
+    refreshMarkers();
 
     if (timeline && !timeline->tracks[m_selectedTrack].used) {
         // The edited track disappeared (e.g. undo of its only events).
@@ -9547,8 +10207,11 @@ void SongView::setDocument(SongDocument *document)
             connect(document, &SongDocument::tracksRemapped, this, &SongView::onTracksRemapped);
         }
     }
+    if (m_document != document)
+        m_markerStrip->songChanged(); // an open editor or drag was the old document's
     m_document = document;
     m_selection.clear();
+    refreshMarkers();
     m_headers->rebuild();   // the "+ Add track" button follows editability
     m_lanes->rebuildRows(); // the "+ Add lane" strip follows editability
     m_events->setDocument(document);
@@ -9603,6 +10266,120 @@ void SongView::setVelocityLaneVisible(bool visible)
         }
     }
     emit velocityLaneVisibilityChanged(visible);
+}
+
+void SongView::refreshMarkers()
+{
+    m_markers = m_document ? m_document->markers() : std::vector<DocMarker>();
+    m_markerStrip->markersChanged();
+}
+
+bool SongView::markersVisible() const
+{
+    return m_markerStrip && !m_markerStrip->isHidden();
+}
+
+void SongView::setMarkersVisible(bool visible)
+{
+    if (markersVisible() == visible)
+        return;
+    if (!visible)
+        m_markerStrip->cancelEdit();
+    m_markerStrip->setVisible(visible);
+    syncPlayheadOverlay();
+}
+
+std::vector<songview::MarkerBand> SongView::markerBands() const
+{
+    return m_markerStrip->bands();
+}
+
+uint64_t SongView::markerSongEndTick() const
+{
+    if (!m_timeline)
+        return 0;
+    // The end-of-track ticks: the song's length as written, past its last
+    // event when it ends on a rest.
+    uint64_t end = m_timeline->lengthTicks;
+    if (m_document) {
+        for (const SmfTrack &track : m_document->smf().tracks)
+            end = std::max(end, track.endTick);
+    }
+    return end;
+}
+
+bool SongView::beginMarkerEdit(uint64_t tick)
+{
+    if (!m_document || m_document->isLocked() || !m_timeline)
+        return false;
+    if (!markersVisible()) {
+        emit markersVisibilityRequested(true); // the View menu shows it everywhere
+        if (!markersVisible())
+            setMarkersVisible(true);
+    }
+    ensureTickVisible(tick);
+    m_markerStrip->beginEdit(tick);
+    return true;
+}
+
+void SongView::addMarkerAtEditCursor()
+{
+    beginMarkerEdit(m_editCursorTick);
+}
+
+QString SongView::markerTextErrorMessage(MarkerTextError error, const QString &text)
+{
+    switch (error) {
+    case MarkerTextError::None:
+        return QString();
+    case MarkerTextError::Empty:
+        return tr("A marker needs a name.");
+    case MarkerTextError::TooLong:
+        return tr("Marker names can be at most %1 characters.").arg(SongDocument::kMarkerTextMax);
+    case MarkerTextError::Unprintable:
+        return tr("Marker names can only use Latin-1 characters (Western European letters, "
+                  "digits and punctuation).");
+    case MarkerTextError::LoopCommand:
+        return tr("\"%1\" is read by the song build as a loop or label marker, so it can't be a "
+                  "marker name.")
+            .arg(text.trimmed());
+    }
+    return QString();
+}
+
+bool SongView::commitMarkerText(uint64_t tick, const QString &text)
+{
+    if (text.trimmed().isEmpty())
+        return true; // nothing to write
+    if (!m_document)
+        return false;
+    const MarkerTextError error = SongDocument::markerTextError(text);
+    if (error != MarkerTextError::None) {
+        announce(markerTextErrorMessage(error, text));
+        return false;
+    }
+    m_document->setMarker(tick, text);
+    return true;
+}
+
+void SongView::selectMarkerRegion(uint64_t tick)
+{
+    for (size_t i = 0; i < m_markers.size(); i++) {
+        if (m_markers[i].tick != tick)
+            continue;
+        const uint64_t end = i + 1 < m_markers.size() ? m_markers[i + 1].tick : markerSongEndTick();
+        if (end <= tick) {
+            announce(tr("The marker \u201C%1\u201D has no region before the song ends.")
+                         .arg(m_markers[i].text));
+            return;
+        }
+        TimeSelection sel;
+        sel.startTick = tick;
+        sel.endTick = end;
+        setTimeSelection(sel);
+        announceTimeSelection();
+        return;
+    }
 }
 
 bool SongView::cpuProfileVisible() const
@@ -11159,6 +11936,12 @@ bool SongView::handleEditKey(QKeyEvent *event, keymap::Context surface)
         event->accept();
         return true;
     }
+    if (keys.matches(event, QStringLiteral("markers.add_at_cursor"))) {
+        if (!event->isAutoRepeat())
+            addMarkerAtEditCursor();
+        event->accept();
+        return true;
+    }
     if (keys.matches(event, QStringLiteral("transport.metronome"))) {
         if (!event->isAutoRepeat())
             emit metronomeRequested();
@@ -11314,7 +12097,8 @@ bool SongView::userGestureActive() const
 {
     return (m_ruler && m_ruler->gestureActive()) || (m_roll && m_roll->gestureActive()) ||
            (m_lanes && m_lanes->gestureActive()) ||
-           (m_velocityLane && m_velocityLane->gestureActive());
+           (m_velocityLane && m_velocityLane->gestureActive()) ||
+           (m_markerStrip && m_markerStrip->gestureActive());
 }
 
 void SongView::syncPlayheadOverlay()
@@ -12425,6 +13209,8 @@ void SongView::refreshTimelineViews()
     m_velocityLane->invalidateContent();
     m_strip->invalidateContent();
     m_cpuStrip->invalidateContent();
+    m_markerStrip->invalidateContent();
+    m_markerStrip->viewChanged();
     syncPlayheadOverlay();
 }
 
@@ -12441,5 +13227,6 @@ void SongView::resizeEvent(QResizeEvent *event)
             {std::max(120, m_splitter->height() - lanesH - velocityH), velocityH, lanesH});
     }
     updateScrollbars();
+    m_markerStrip->viewChanged();
     syncPlayheadOverlay();
 }

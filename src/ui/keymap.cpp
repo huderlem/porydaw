@@ -176,6 +176,11 @@ const Def kDefs[] = {
     // note to adjust its velocity. Qt maps Ctrl to Cmd on macOS.
     {"roll.velocity_drag", Context::PianoRoll, QT_TR_NOOP("Piano Roll"),
      QT_TR_NOOP("Adjust Velocity (Hold + Drag Note)"), QKeySequence::UnknownKey, "Ctrl", true},
+    // Markers (docs/markers/PLAN.md M5): add a marker at the edit cursor (or
+    // rename the one there) through the strip's inline editor. Dispatched
+    // through handleEditKey like M/S, so a text field keeps Shift+M.
+    {"markers.add_at_cursor", Context::PianoRoll, QT_TR_NOOP("Markers"),
+     QT_TR_NOOP("Add Marker at Edit Cursor"), QKeySequence::UnknownKey, "Shift+M"},
     // Velocity lane: hold the modifier while starting a gesture to write
     // exact velocities on a PSG track instead of the voice's own detents.
     // Captured at the press, so the values a drag lands on cannot change

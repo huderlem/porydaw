@@ -146,6 +146,11 @@ int runCpuCheck(const QString &projectRoot, const QString &songLabel);
 // step 7): the background render, its triggers, the strip and its toggle.
 // Redirects QSettings itself.
 int runCpuProfileCheck(const QString &projectRoot, const QString &songLabel);
+// markercheck.cpp; the marker strip (docs/markers/PLAN.md step 1): marker
+// reading, edits, undo, text rules and ripples in the document, the strip
+// driven offscreen, View → Markers. Writes the song's .mid into the
+// project: scratch copy only. Redirects QSettings itself.
+int runMarkerCheck(const QString &projectRoot, const QString &songLabel);
 
 int main(int argc, char *argv[])
 {
@@ -267,6 +272,9 @@ int main(int argc, char *argv[])
     const int cpuProfileCheck = args.indexOf(QStringLiteral("--cpuprofilecheck"));
     if (cpuProfileCheck >= 0 && cpuProfileCheck + 2 < args.size())
         return runCpuProfileCheck(args[cpuProfileCheck + 1], args[cpuProfileCheck + 2]);
+    const int markerCheck = args.indexOf(QStringLiteral("--markercheck"));
+    if (markerCheck >= 0 && markerCheck + 2 < args.size())
+        return runMarkerCheck(args[markerCheck + 1], args[markerCheck + 2]);
     const int recCheck = args.indexOf(QStringLiteral("--reccheck"));
     if (recCheck >= 0 && recCheck + 2 < args.size())
         return runRecordCheck(args[recCheck + 1], args[recCheck + 2]);

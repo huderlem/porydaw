@@ -52,6 +52,7 @@ class VelocityLane;
 class LaneToggleBar;
 class OtherStrip;
 class CpuProfileStrip;
+class MarkerStrip;
 class PlayheadOverlay;
 class TrackHeaderPanel;
 
@@ -115,6 +116,19 @@ inline int selectionRingPixels(qreal dpr)
 {
     return std::max(1, qRound(1.5 * dpr));
 }
+// One region of the marker strip (docs/markers/PLAN.md M2, M4) as laid out
+// at the current zoom and scroll, in the strip's widget coordinates. Paint
+// and hit-testing share the layout (SongView::markerBands), so harnesses
+// and later decorations read exactly what is drawn.
+struct MarkerBand {
+    uint64_t tick = 0;    // the marker's tick (the region start)
+    uint64_t endTick = 0; // the next marker's tick, or the song end (>= tick)
+    qreal x0 = 0.0;       // the region's left edge (device-pixel rounded)
+    qreal x1 = 0.0;       // its right edge; the last band's runs on to the strip end
+    QString text;         // the marker's full text
+    QString label;        // the text as drawn, elided; empty = edge tick only
+    QRectF labelRect;     // where label is drawn (empty when label is)
+};
 } // namespace songview
 
 // Song view: time ruler, multi-track piano roll (selected track in full
@@ -313,6 +327,37 @@ class SongView : public QWidget
     QString cpuProfileToolTip(qreal x) const;
     // The strip's colour for a frame of `cycles` (harness and paint).
     QColor cpuProfileColor(int32_t cycles) const;
+
+    // The marker strip under the ruler (docs/markers/PLAN.md M4, M5): the
+    // song's Marker metas as labelled regions. App-wide preference (View →
+    // Markers, shown by default), mirrored into every tab. markers() is the
+    // document's list as of the last setSong/updateSong/setDocument (empty
+    // without a document).
+    bool markersVisible() const;
+    void setMarkersVisible(bool visible);
+    const std::vector<DocMarker> &markers() const { return m_markers; }
+    // The strip's layout at the current zoom and scroll (see MarkerBand),
+    // the dragged marker's live position included.
+    std::vector<songview::MarkerBand> markerBands() const;
+    // The tick the marker strip treats as the song end: the last region
+    // runs to it.
+    uint64_t markerSongEndTick() const;
+    // Opens the strip's inline editor on the marker at tick, or on a new
+    // one there (added when the editor commits non-empty text). Shows the
+    // strip if hidden and scrolls tick into view. False when the song is
+    // not editable.
+    bool beginMarkerEdit(uint64_t tick);
+    // The markers.add_at_cursor command: beginMarkerEdit at the edit cursor.
+    void addMarkerAtEditCursor();
+    // Writes a marker label typed into the strip (setMarker), announcing
+    // why when the text is refused. True when the text was accepted (even
+    // if unchanged); an empty label is a no-op.
+    bool commitMarkerText(uint64_t tick, const QString &text);
+    // The status line's explanation for a refused label.
+    static QString markerTextErrorMessage(MarkerTextError error, const QString &text);
+    // The strip's "Select region": the time selection over the marker's
+    // region [tick, end).
+    void selectMarkerRegion(uint64_t tick);
 
     // Raw MIDI event list: an alternative to the piano roll in the same
     // screen space (the ruler, headers, and automation lanes stay). Per-song
@@ -1011,6 +1056,10 @@ class SongView : public QWidget
     // The CPU profile strip's own "Hide CPU Profile" (its context menu);
     // the main window mirrors it into the View-menu checkbox.
     void cpuProfileVisibilityRequested(bool visible);
+    // The marker strip's own "Hide Markers", or the add-marker command
+    // asking to show it; the main window mirrors it into the View-menu
+    // checkbox (which then calls setMarkersVisible on every tab).
+    void markersVisibilityRequested(bool visible);
     // Jump-from-context voice navigation: the main window raises the
     // voicegroup dock and selects this slot.
     void revealVoiceRequested(int program);
@@ -1062,6 +1111,8 @@ class SongView : public QWidget
     double maxRollScroll() const;
     void updateScrollbars();
     void rebuildAfterSongChange();
+    // Re-reads the document's markers into m_markers (cleared without one).
+    void refreshMarkers();
     // Adds the empty lanes (and the take's lanes) the model lacks; true
     // when it added one.
     bool mergeEmptyLanes();
@@ -1135,6 +1186,8 @@ class SongView : public QWidget
     bool m_splitInit = false;        // initial sizes applied on first layout
     songview::OtherStrip *m_strip = nullptr;
     songview::CpuProfileStrip *m_cpuStrip = nullptr;
+    songview::MarkerStrip *m_markerStrip = nullptr;
+    std::vector<DocMarker> m_markers; // the document's, refreshed with the timeline
     std::shared_ptr<const CpuProfile> m_cpuProfile;
     bool m_cpuProfiling = false;
     int32_t m_cpuBudgetCycles = cpubudget::kDefault;

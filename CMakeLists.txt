@@ -382,6 +382,7 @@ qt_add_executable(porydaw
     src/polycheck.cpp
     src/cpucheck.cpp
     src/cpuprofilecheck.cpp
+    src/markercheck.cpp
     src/primecheck.cpp
     src/xcmdcheck.cpp
     src/smfcheck.cpp

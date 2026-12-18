@@ -5,7 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-Nothing, yet.
+
+## Added
+- Added markers for labelling parts of a song, like "Verse" or "Am7". They're shown in a new row under the timeline ruler.
+   - Double-click the row to add a marker (or press `Shift+M` to add one at the edit cursor). Double-click a marker's name to rename it, drag its edge to move it, and right-click it for more options.
+   - Markers are saved in the `.mid` file as standard MIDI markers, so markers from other music programs show up too.
+   - Hide the row with `View -> Markers`.
 
 ## [1.4.0] - 2026-10-31
 

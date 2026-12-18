@@ -199,6 +199,10 @@ enum class Role {
     song_view_automation_default_curve,
     song_view_automation_tempo_curve,
     song_view_file_event_marker,
+    // The marker strip under the ruler (docs/markers/PLAN.md M4): a region's
+    // band on the timeline chrome, and the edge that starts it.
+    song_view_marker_band,
+    song_view_marker_edge,
     song_view_add_automation_lane_action,
 
     // Sample Editor waveform trace, painted on the item surface behind it.

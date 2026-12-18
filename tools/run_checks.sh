@@ -129,6 +129,7 @@ run vkeycheck        base --vkeycheck SCRATCH mus_abandoned_ship
 run reccheck         base --reccheck SCRATCH mus_abandoned_ship
 run cpucheck         base --cpucheck SCRATCH mus_abandoned_ship
 run cpuprofilecheck  base --cpuprofilecheck SCRATCH mus_abandoned_ship
+run markercheck     base --markercheck SCRATCH mus_abandoned_ship
 run loopcheck        -    --loopcheck
 run ignorecheck      -    --ignorecheck SCRATCH
 run bundlecheck      -    --bundlecheck SCRATCH

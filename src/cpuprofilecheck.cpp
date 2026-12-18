@@ -117,6 +117,10 @@ bool MainWindow::runCpuProfileCheck(const QString &projectRoot, const QString &s
     QWidget *ruler = view.findChild<QWidget *>(QStringLiteral("timeRuler"));
     if (!check(strip && ruler, "the CPU profile strip or the ruler is missing"))
         return false;
+    // The marker strip (docs/markers/PLAN.md M4, shown by default) sits
+    // between the ruler and this strip; with it hidden, the ruler is above.
+    QWidget *markerStrip = view.findChild<QWidget *>(QStringLiteral("markerStrip"));
+    QWidget *above = markerStrip && view.markersVisible() ? markerStrip : ruler;
     QCoreApplication::processEvents();
     // Off by default: no strip, no profile job, nothing for a plugin.
     check(!view.cpuProfileVisible() && !strip->isVisible(), "the strip is shown by default");
@@ -137,8 +141,8 @@ bool MainWindow::runCpuProfileCheck(const QString &projectRoot, const QString &s
               QSettings().value(QStringLiteral("cpuProfileStrip"), false).toBool(),
           "turning View → CPU Profile on did not show the strip, or did not persist");
     check(strip->mapTo(&view, QPoint(0, 0)).y() ==
-              ruler->mapTo(&view, QPoint(0, 0)).y() + ruler->height(),
-          "the strip does not sit directly under the ruler");
+              above->mapTo(&view, QPoint(0, 0)).y() + above->height(),
+          "the strip does not sit directly under the ruler (and the marker strip)");
     check(view.cpuProfiling(), "the view does not show profiling after the strip was turned on");
 
     const auto ready = [&] { return session.cpuProfile && !session.cpuProfileStale; };
@@ -461,8 +465,8 @@ bool MainWindow::runCpuProfileCheck(const QString &projectRoot, const QString &s
         QCoreApplication::processEvents();
         check(!view.cpuProfileVisible() && !strip->isVisible(),
               "the toggle did not hide the strip");
-        check(layoutUnder(ruler), "with the strip hidden, the roll or headers are not under the "
-                                  "ruler");
+        check(layoutUnder(above), "with the strip hidden, the roll or headers are not under the "
+                                  "ruler (and the marker strip)");
         check(QSettings().contains(QStringLiteral("cpuProfileStrip")) &&
                   !QSettings().value(QStringLiteral("cpuProfileStrip"), true).toBool(),
               "hiding the strip did not persist");

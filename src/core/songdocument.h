@@ -37,6 +37,13 @@ bool metaIsLoopMarker(const SmfEvent &ev, char marker);
 // in the seq chunk whose whole text is one of these.
 bool nameIsLoopMarker(const QString &name);
 
+// True for a text-type meta (0x01-0x07) whose text mid2agb or porydaw's
+// playback reads as a loop/label command: smfMetaIsMarker's reading, or
+// the same vocabulary after MidiTimeline's 32-byte truncation.
+bool metaIsLoopCommand(const SmfEvent &ev);
+// A song marker event: a Marker meta (0x06) that is not a loop command.
+bool metaIsSongMarker(const SmfEvent &ev);
+
 // Maps every pre-mutation SMF chunk and engine slot to its post-mutation
 // owner (tracksRemapped). A value of -1 means the old owner was deleted or
 // stopped being an engine track; the post-mutation counts identify inserted
@@ -89,6 +96,27 @@ struct DocTimeSig {
     uint64_t tick = 0;
     uint8_t numerator = 4;
     uint8_t denomPow2 = 2; // denominator = 1 << denomPow2
+};
+
+// A song marker (docs/markers/PLAN.md M1-M3): a MIDI Marker meta (0x06)
+// labelling the region that runs from its tick to the next marker's (or the
+// song end). Text metas mid2agb or porydaw read as loop/label commands ("[",
+// "]", "][", ":") are loop markers, never song markers. Same staleness rule
+// as DocNote.
+struct DocMarker {
+    int smfTrack = -1;
+    size_t index = 0;
+    uint64_t tick = 0;
+    QString text; // the payload as Latin-1, trimmed (never a loop command)
+};
+
+// Why a label can't be written as a marker (SongDocument::markerTextError).
+enum class MarkerTextError {
+    None,
+    Empty,       // nothing left after trimming
+    TooLong,     // more than SongDocument::kMarkerTextMax characters
+    Unprintable, // a control character or one outside Latin-1
+    LoopCommand, // mid2agb (or porydaw's playback) would read a loop/label command
 };
 
 // The editable song document (SPEC.md §4): a full-fidelity SMF model plus the
@@ -175,6 +203,13 @@ class SongDocument : public QObject
     // Time signatures (meta 0x58), sorted by tick. When several share a tick
     // the last one is the one the bar grid honors.
     std::vector<DocTimeSig> timeSigs() const;
+    // Song markers (docs/markers/PLAN.md M1-M2), sorted by tick, one per
+    // tick: Marker metas (0x06) from any chunk that are not loop commands
+    // (metaIsLoopCommand). When several share a tick, the last in chunk and
+    // event order is the one shown and renamed; moveMarker and deleteMarker
+    // take every one at the tick.
+    std::vector<DocMarker> markers() const;
+    bool findMarker(uint64_t tick, DocMarker *out) const;
 
     // Edits. Each call pushes one undoable command and emits documentChanged.
     void addNote(int engineTrack, uint64_t tick, uint8_t key, uint32_t duration, uint8_t velocity);
@@ -338,9 +373,10 @@ class SongDocument : public QObject
     // vanishing (unless a point shifts onto that seam from endTick anyway).
     // tracks ripple notes plus every non-note channel event of the track;
     // wholeSong — the all-tracks cut — ignores tracks/lanes and ripples
-    // every engine track plus the global rows: tempo, time signatures, loop
-    // markers and other metas (moved to the seam, never deleted), and each
-    // chunk's end-of-track tick, so the song itself gets shorter. One
+    // every engine track plus the global rows: tempo, time signatures and
+    // song markers (value streams, as above), loop markers and other metas
+    // (moved to the seam, never deleted), and each chunk's end-of-track
+    // tick, so the song itself gets shorter. One
     // undoable command; returns false when nothing would change.
     using RippleScope = ::RippleScope;
     bool removeTimeRange(uint64_t startTick, uint64_t endTick, const RippleScope &scope);
@@ -399,6 +435,28 @@ class SongDocument : public QObject
     // Move or create a loop marker; tick == -1 removes it.
     void setLoopTick(bool endMarker, int64_t tick);
 
+    // Marker edits (docs/markers/PLAN.md M3, M5), one undo entry each; each
+    // returns whether it pushed one. Text is trimmed and must pass
+    // markerTextError (an existing marker whose text breaks the rules still
+    // reads and moves; only new text is checked). setMarker adds a marker
+    // in the first chunk, or renames the one already at the tick in place
+    // (M2: one per tick); unchanged text pushes nothing. moveMarker
+    // relocates every marker at fromTick and refuses a tick another marker
+    // holds; deleteMarker removes every marker at the tick.
+    // Markers never sit past their chunk's end-of-track: an insert there
+    // grows the chunk's end, and mid2agb ends every track at the later of
+    // its own end and the seq chunk's (MergeEvents), so the built song would
+    // get a longer final wait — a marker must never change the build.
+    // markerTickLimit is chunk 0's end (where setMarker writes); setMarker
+    // refuses ticks above it, moveMarker ticks above a moved marker's own
+    // chunk end.
+    static constexpr int kMarkerTextMax = 64;
+    uint64_t markerTickLimit() const;
+    static MarkerTextError markerTextError(const QString &text);
+    bool setMarker(uint64_t tick, const QString &text);
+    bool moveMarker(uint64_t fromTick, uint64_t toTick);
+    bool deleteMarker(uint64_t tick);
+
     // Set the time signature at a tick: modifies the winning 0x58 meta
     // already there (keeping its chunk and metronome bytes), or inserts a
     // new one in the seq chunk, like tempo and loop markers. moveTimeSig
@@ -425,8 +483,8 @@ class SongDocument : public QObject
     int duplicateTrack(int engineTrack);
     // Removes the track's chunk — except chunk 0 (the seq chunk mid2agb
     // reads tempo/timesig/loop from), which only has its channel events
-    // stripped; a winning loop marker inside a removed chunk is moved to
-    // chunk 0 so the loop survives.
+    // stripped; a winning loop marker, time signatures and song markers
+    // inside a removed chunk are moved to chunk 0 so they survive.
     void deleteTrack(int engineTrack);
     // Fold one track into another, one undo entry: the source's channel
     // events on its OWN channel (duplicateTrack's rule) land in the
@@ -449,8 +507,9 @@ class SongDocument : public QObject
     // Reorder: the track lands at the target track's engine slot. The
     // track's chunk moves, events untouched — AGB track order is chunk
     // order — and when the move displaces chunk 0, the seq globals (tempo,
-    // time signatures, loop markers) migrate to the new first chunk, where
-    // mid2agb and the tempo lane read them. Returns true when a command was
+    // time signatures, loop markers, and the song markers with them) migrate
+    // to the new first chunk, where mid2agb and the tempo lane read them.
+    // Returns true when a command was
     // pushed (false: no-op or unmapped slot).
     bool moveTrack(int engineTrack, int targetEngine);
 

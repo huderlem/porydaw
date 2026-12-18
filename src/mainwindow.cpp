@@ -227,6 +227,8 @@ const QString kCpuBudgetLegacyPercentKey = QStringLiteral("engine/cpuBudgetPerce
 // The CPU profile strip under the ruler (docs/cpu-meter/PLAN.md D3), on by
 // default: a thin band, it costs the roll little height.
 const QString kCpuProfileKey = QStringLiteral("cpuProfileStrip");
+// View → Markers (docs/markers/PLAN.md M4): app-wide, shown by default.
+const QString kMarkersKey = QStringLiteral("markerStrip");
 // Edits recompute the profile once they have paused this long.
 constexpr int kCpuProfileDebounceMs = 500;
 // Punch recording on/off (docs/punch/PLAN.md P1), app-wide like the
@@ -1538,6 +1540,18 @@ void MainWindow::buildUi()
         }
     });
 
+    // The marker strip under the ruler (docs/markers/PLAN.md M4): app-wide,
+    // persisted, shown by default.
+    m_markersAction = viewMenu->addAction(tr("&Markers"));
+    m_markersAction->setCheckable(true);
+    m_markersAction->setObjectName(QStringLiteral("viewMarkersAction"));
+    m_markersAction->setChecked(QSettings().value(kMarkersKey, true).toBool());
+    connect(m_markersAction, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(kMarkersKey, on);
+        for (const auto &session : m_sessions)
+            session->view->setMarkersVisible(on);
+    });
+
     // The CPU profile strip under the ruler (docs/cpu-meter/PLAN.md D3):
     // app-wide, persisted, hidden by default. Hidden, no profile is made.
     m_cpuProfiler = new CpuProfiler(this);
@@ -1812,6 +1826,8 @@ SongSession *MainWindow::createSession()
     s->view->setMidiControls(midiControlsOf(*m_midiInput));
     s->view->setVelocityLaneVisible(m_velocityLaneAction->isChecked());
     s->view->setAutomationLanesVisible(m_automationLanesAction->isChecked());
+    s->view->setMarkersVisible(m_markersAction->isChecked());
+    connect(s->view, &SongView::markersVisibilityRequested, m_markersAction, &QAction::setChecked);
     s->view->setCpuProfileVisible(m_cpuProfileAction->isChecked());
     s->view->setCpuBudgetCycles(m_cpuBudgetCycles);
     connect(s->view, &SongView::cpuProfileVisibilityRequested, m_cpuProfileAction,

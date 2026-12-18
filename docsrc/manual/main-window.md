@@ -39,6 +39,33 @@ See [Working with Tracks](tracks.md) for more details.
 <!-- TODO: Timeline, grid, loop region markers, edit cursor vs. playhead.
 Editing details in [Editing Notes](piano-roll.md). -->
 
+## Markers
+
+The **Markers** row under the timeline ruler labels parts of the song: "Intro",
+"Verse A", "Am7", anything you like. Each marker starts a region that runs until
+the next marker (the last one runs to the end of the song), so you can always see
+which part of the song you're looking at.
+
+- **Add a marker:** double-click an empty spot in the row, type a name and press
+  `Enter` (`Escape` cancels). It lands on the nearest grid line. `Shift+M` adds one
+  at the edit cursor.
+- **Rename:** double-click a marker's name, or click it and press `F2`.
+- **Move:** drag a marker's left edge. Hold `Alt` to place it between grid lines.
+- **Delete:** click a marker and press `Delete`, or right-click it.
+- **Right-click** a marker for Rename, Delete and *Select region*, which selects the
+  marker's whole region as a time selection.
+
+Markers can't go past the end of the song: dragging one there stops at the end,
+and double-clicking past the end does nothing.
+
+Every change can be undone. Markers are saved in the song's `.mid` file as
+standard MIDI markers, so they also show up in other music programs, and they never
+change how the song sounds in-game. A few names are reserved because the song build
+reads them as loop markers: `[`, `]`, `][` and `:`.
+
+When you insert or remove time across the whole song, the markers move with
+everything else. Hide the row with `View -> Markers`.
+
 ## The transport bar
 
 <!-- TODO: Play/pause/stop, Record (only shown while a MIDI keyboard is

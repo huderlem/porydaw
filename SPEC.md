@@ -554,6 +554,48 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   Hover gives the frame's percent, cycles, bar and the three terms (the gutter: the
   peak); right-click hides it. Hidden, nothing is rendered. Songs over 10 minutes are
   skipped. Plugins read it through `porydaw.audio.cpuProfile()`.
+- **Marker strip** (View → Markers, shown by default, app-wide and persisted;
+  docs/markers/PLAN.md M1–M5): a row directly under the time ruler (above the CPU
+  profile strip), part of the header like it — the playhead and its triangle start
+  below it. A marker is a standard MIDI Marker meta (0x06) — no sidecar data, so
+  markers from other DAWs show up as is — read from any chunk and written to the
+  first; text metas mid2agb (or porydaw's playback, after its 32-byte truncation)
+  reads as a loop/label command (`[`, `]`, `][`, `:`) are loop markers and never
+  show here, and other text metas (0x01 text, lyrics, cue points) stay event-list
+  only. A marker is a point with text: its region runs to the next marker (the
+  last to the song end, the chunks' end-of-track); at most one per tick (several
+  0x06 at one tick in a foreign file: the last in chunk/event order shows and is
+  renamed; move and delete take them all). Each region paints as a band
+  (`song_view_marker_band`, left edge `song_view_marker_edge`) with its label elided
+  to fit and held at the timeline's left edge while the band starts off-screen; a
+  band with no room for a letter and an ellipsis shows only its edge. Labels are
+  trimmed, 1–64 characters, Latin-1 printable; the loop vocabulary is refused with
+  a status message (a foreign marker that breaks the rules still shows). Editing:
+  double-click a label or an edge to rename it inline, anywhere else to add a marker
+  at the snapped grid line (inline editor: Return commits, Escape cancels, an empty
+  name writes nothing, an untouched name — even a foreign one the editor shows cut
+  to 64 characters — writes nothing); drag an edge to move (snapped, Alt on the
+  clock grid; never onto another marker). A marker never goes past the song end
+  (`SongDocument::markerTickLimit`, chunk 0's end-of-track; a move also stays within
+  the marker's own chunk end): inserting past a chunk's end would grow it, and
+  mid2agb ends every track at the later of its own and the seq chunk's end, so the
+  built song would gain a longer final wait. A drag clamps to the end, a
+  double-click past it adds nothing and says so in the status bar, and the menu's
+  Add marker here is disabled there. Right-click for Add marker here / Rename /
+  Delete / Select region (the time selection over the region) / Hide Markers; a
+  click focuses a marker (the strip never takes click focus otherwise: a click off
+  the bands, Escape, or a cancelled new marker hand the keyboard back to the roll,
+  and any other key on a focused marker goes to the roll too): F2 renames, the
+  Delete binding deletes. `markers.add_at_cursor`
+  (default `Shift+M`, dispatched from the focused roll/lanes/strip like M/S) opens
+  the editor at the edit cursor, showing the strip if hidden. Every edit is one undo
+  step (`SongDocument::setMarker` / `moveMarker` / `deleteMarker`). Markers ripple
+  with the whole-song insert-space and remove-range edits like tempo and time
+  signatures (a removed span takes its markers, the one whose region runs past it
+  moves to the seam unless the span reaches the song end; a gap at tick 0 leaves a
+  tick-0 marker in place; loop commands are not part of this stream); track- and
+  lane-scoped ripples never move them, and Move/Delete Track keep them in the first
+  chunk. Locked (bundle) songs show markers read-only. `--markercheck` covers it.
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
   (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle).
 - **MIDI event list** (View → MIDI Event List; swaps in for the piano roll):
@@ -758,8 +800,9 @@ open.
 ### 7.1 Playhead rendering & timeline paint caching
 
 - One transparent `PlayheadOverlay` widget spans every timeline-aligned surface
-  (ruler triangle, roll, automation lanes, other-events strip; the CPU profile strip,
-  when shown, extends the ruler's header and the triangle sits below it) and draws the
+  (ruler triangle, roll, automation lanes, other-events strip; the marker and CPU
+  profile strips, when shown, extend the ruler's header and the triangle sits below
+  them) and draws the
   glow + 1 px core at a sample-accurate, fractional x.
 - **Native compositor paths:** on macOS the playhead is CALayer sublayers of the
   top-level window's content view (masked to the visible surfaces); on Windows a
@@ -770,8 +813,8 @@ open.
   `PORYDAW_FORCE_WIDGET_PLAYHEAD` environment variable forces the fallback for
   debugging. Elsewhere (Linux, and whenever the platform path is unavailable)
   the overlay paints antialiased vectors, which keeps the same subpixel motion.
-- **Timeline paint caching:** roll, lanes, the other-events strip and the CPU profile
-  strip derive from
+- **Timeline paint caching:** roll, lanes, the other-events strip, the marker strip
+  and the CPU profile strip derive from
   `TimelineSurface`, which rasterizes content into a cached pixmap so the
   playhead sweeping across them costs blits, not note/lane re-rasters. Content
   changes must go through `invalidateContent()` — a plain `update()` repaints

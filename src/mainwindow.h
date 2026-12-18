@@ -154,6 +154,10 @@ class MainWindow : public QMainWindow
     // docs/cpu-meter/PLAN.md step 7): the offline profile, its triggers,
     // the strip and its toggle. QSettings must be redirected.
     bool runCpuProfileCheck(const QString &projectRoot, const QString &songLabel);
+    // Marker strip check, window part (--markercheck; markercheck.cpp,
+    // docs/markers/PLAN.md step 1): View → Markers and the strip's own
+    // show/hide requests. QSettings must be redirected.
+    bool runMarkerCheck(const QString &projectRoot, const QString &songLabel);
 
     // Opens a song bundle (a .porysong file, or a folder holding a
     // porysong.json) in a read-only tab — with or without a project open
@@ -927,6 +931,7 @@ class MainWindow : public QMainWindow
     QAction *m_noteNamesAction = nullptr;
     QAction *m_velocityLaneAction = nullptr;
     QAction *m_automationLanesAction = nullptr;
+    QAction *m_markersAction = nullptr; // View → Markers
     QLabel *m_masterVolCaption = nullptr;
     QSpinBox *m_masterVolSpin = nullptr;
     QLabel *m_tempoCaption = nullptr;

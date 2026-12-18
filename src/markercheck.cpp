@@ -1,0 +1,1304 @@
+#include <QAction>
+#include <QApplication>
+#include <QContextMenuEvent>
+#include <QDeadlineTimer>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFontMetricsF>
+#include <QImage>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <memory>
+
+#include "core/miditimeline.h"
+#include "core/songdocument.h"
+#include "mainwindow.h"
+#include "project/decompproject.h"
+#include "songsession.h"
+#include "ui/keymap.h"
+#include "ui/layout.h"
+#include "ui/songview.h"
+#include "ui/theme/themeruntime.h"
+#include "ui/typography.h"
+
+// --markercheck <projectRoot> <songLabel>: the marker strip (docs/markers/
+// PLAN.md step 1, M1-M5 and M8). Writes the song's .mid with foreign
+// markers into the project (scratch copy only); QSettings is redirected
+// into a temp dir first.
+//
+// Document: Marker metas (0x06) from any chunk read as markers, sorted, one
+// per tick (the last wins); loop commands ("[" "]" "][" ":", the 32-byte
+// truncated reading too) and other text metas never do; an untouched file
+// writes back byte for byte, and so does one after a rename and its undo;
+// add / rename / move / delete are one undo step each and redo; M3's text
+// rules refuse the mid2agb vocabulary, empty, over-long and non-Latin-1
+// text and push nothing; adding at an occupied tick renames (one per
+// tick); a move onto another marker is refused, a move or delete takes
+// every marker at the tick; a whole-song ripple insert shifts the markers
+// at or past the gap (a gap at tick 0 leaves the tick-0 marker), a
+// whole-song ripple delete removes the markers inside the span except the
+// one whose region runs past it (moved to the seam), shifts the later
+// ones, keeps one per tick; track- and lane-scoped ripples never move a
+// marker; Move Track and Delete Track keep the markers (in chunk 0). No
+// marker is added past chunk 0's end or moved past its own chunk's end
+// (the build would get longer); a whole-song delete reaching the song end
+// rescues nothing, and loop commands are never part of the marker stream.
+//
+// Strip, driven offscreen in a standalone SongView: directly under the
+// ruler and shown by default; bands match the markers and paint in the
+// band colour; double-click on a region adds at the snapped grid line
+// through the inline editor (Return commits, Escape cancels, refused text
+// is announced and writes nothing); double-click a label renames; an edge
+// drag moves (snapped, Alt on the clock grid) and never lands on another
+// marker; a click focuses a marker, F2 renames and Delete deletes it; the
+// context menu's Add / Rename / Delete / Select region / Hide; Shift+M at
+// the edit cursor (showing a hidden strip); a locked document opens no
+// editor; narrow and zoomed-out layouts elide or drop labels and paint;
+// a drag clamps at the song end, Add marker here is off and a double-click
+// adds nothing past it; an untouched foreign marker's editor writes nothing
+// on Return or focus-out; the strip never keeps click focus (clicks off the
+// bands, Escape, a cancelled add, and other keys go to the roll); an open
+// editor follows a zoom; a song or document swap under an open editor or a
+// live drag writes nothing.
+//
+// Window: View → Markers is on by default, hides and shows the strip,
+// persists, and the strip's own Hide unchecks it.
+
+using songview::kGutterW;
+using songview::MarkerBand;
+
+namespace {
+
+int g_failures = 0;
+
+bool check(bool ok, const char *what)
+{
+    if (!ok) {
+        std::fprintf(stderr, "markercheck: FAIL: %s\n", what);
+        g_failures++;
+    }
+    return ok;
+}
+
+SmfEvent textMeta(uint64_t tick, uint8_t type, const QByteArray &text)
+{
+    SmfEvent ev;
+    ev.tick = tick;
+    ev.status = 0xFF;
+    ev.metaType = type;
+    ev.blob = text;
+    return ev;
+}
+
+// Inserts ev into the track at the end of its tick group (file order).
+void insertEvent(SmfTrack &track, const SmfEvent &ev)
+{
+    auto it = std::upper_bound(track.events.begin(), track.events.end(), ev.tick,
+                               [](uint64_t t, const SmfEvent &e) { return t < e.tick; });
+    track.events.insert(it, ev);
+    track.endTick = std::max(track.endTick, ev.tick);
+}
+
+// Every song-marker event at tick, in any chunk.
+int markerEventsAt(const SongDocument &doc, uint64_t tick)
+{
+    int n = 0;
+    for (const SmfTrack &track : doc.smf().tracks) {
+        for (const SmfEvent &ev : track.events)
+            n += (ev.tick == tick && metaIsSongMarker(ev)) ? 1 : 0;
+    }
+    return n;
+}
+
+QString markerText(const SongDocument &doc, uint64_t tick)
+{
+    DocMarker marker;
+    return doc.findMarker(tick, &marker) ? marker.text : QString();
+}
+
+std::vector<std::pair<uint64_t, QString>> markerList(const SongDocument &doc)
+{
+    std::vector<std::pair<uint64_t, QString>> out;
+    for (const DocMarker &marker : doc.markers())
+        out.push_back({marker.tick, marker.text});
+    return out;
+}
+
+bool ticksUnique(const SongDocument &doc)
+{
+    const std::vector<DocMarker> list = doc.markers();
+    for (size_t i = 1; i < list.size(); i++) {
+        if (list[i].tick <= list[i - 1].tick)
+            return false;
+    }
+    return true;
+}
+
+// The open popup menu, if any (a top-level scan: activePopupWidget is not
+// reliable offscreen).
+QMenu *openMenu()
+{
+    for (QWidget *w : QApplication::topLevelWidgets()) {
+        if (auto *menu = qobject_cast<QMenu *>(w)) {
+            if (menu->isVisible())
+                return menu;
+        }
+    }
+    return nullptr;
+}
+
+// Triggers the first enabled action of the next popup whose text starts
+// with prefix (closes the menu when there is none; *found reports which),
+// noting every action's text in *texts. A 0 ms poll: offscreen, an exec()'d
+// menu can dismiss itself within a few ms.
+void pickNextMenuAction(const QString &prefix, bool *found, QStringList *texts = nullptr,
+                        QDeadlineTimer deadline = QDeadlineTimer(3000))
+{
+    QTimer::singleShot(0, [prefix, found, texts, deadline] {
+        QMenu *menu = openMenu();
+        if (!menu) {
+            if (!deadline.hasExpired())
+                pickNextMenuAction(prefix, found, texts, deadline);
+            return;
+        }
+        QAction *hit = nullptr;
+        for (QAction *a : menu->actions()) {
+            if (texts && !a->isSeparator())
+                texts->append(a->text());
+            if (!hit && a->text().startsWith(prefix) && a->isEnabled())
+                hit = a;
+        }
+        *found = hit != nullptr;
+        if (hit) {
+            // Activated as a keyboard pick would, so exec() returns it (a
+            // programmatic trigger() leaves the menu open).
+            menu->setActiveAction(hit);
+            QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QCoreApplication::sendEvent(menu, &enter);
+        } else {
+            menu->close();
+        }
+    });
+}
+
+void sendMouse(QWidget *w, QEvent::Type type, QPointF pos, Qt::MouseButton button,
+               Qt::KeyboardModifiers mods = Qt::NoModifier)
+{
+    const Qt::MouseButtons buttons =
+        type == QEvent::MouseButtonRelease ? Qt::MouseButtons() : Qt::MouseButtons(button);
+    QMouseEvent ev(type, pos, w->mapToGlobal(pos.toPoint()),
+                   type == QEvent::MouseMove ? Qt::NoButton : button,
+                   type == QEvent::MouseMove ? Qt::MouseButtons(button) : buttons, mods);
+    QCoreApplication::sendEvent(w, &ev);
+}
+
+void click(QWidget *w, QPointF pos)
+{
+    sendMouse(w, QEvent::MouseButtonPress, pos, Qt::LeftButton);
+    sendMouse(w, QEvent::MouseButtonRelease, pos, Qt::LeftButton);
+}
+
+void doubleClick(QWidget *w, QPointF pos)
+{
+    click(w, pos);
+    sendMouse(w, QEvent::MouseButtonDblClick, pos, Qt::LeftButton);
+    sendMouse(w, QEvent::MouseButtonRelease, pos, Qt::LeftButton);
+}
+
+void drag(QWidget *w, QPointF from, QPointF to, Qt::KeyboardModifiers mods = Qt::NoModifier)
+{
+    sendMouse(w, QEvent::MouseButtonPress, from, Qt::LeftButton, mods);
+    const QPointF mid = (from + to) / 2;
+    sendMouse(w, QEvent::MouseMove, mid, Qt::LeftButton, mods);
+    sendMouse(w, QEvent::MouseMove, to, Qt::LeftButton, mods);
+    sendMouse(w, QEvent::MouseButtonRelease, to, Qt::LeftButton, mods);
+}
+
+void key(QWidget *w, int k, Qt::KeyboardModifiers mods = Qt::NoModifier,
+         const QString &text = QString())
+{
+    QKeyEvent press(QEvent::KeyPress, k, mods, text);
+    QCoreApplication::sendEvent(w, &press);
+    QKeyEvent release(QEvent::KeyRelease, k, mods, text);
+    QCoreApplication::sendEvent(w, &release);
+}
+
+void contextMenu(QWidget *w, QPointF pos)
+{
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, pos.toPoint(), w->mapToGlobal(pos.toPoint()));
+    QCoreApplication::sendEvent(w, &ev);
+}
+
+const MarkerBand *bandAt(const std::vector<MarkerBand> &bands, uint64_t tick)
+{
+    for (const MarkerBand &band : bands) {
+        if (band.tick == tick)
+            return &band;
+    }
+    return nullptr;
+}
+
+// ------------------------------------------------------------ document
+
+void checkDocument(const SongInfo &info, const SmfFile &injected, const QByteArray &injectedBytes,
+                   uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "the song with markers did not load"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+
+    // Reading: sorted, one per tick (the last wins), loop commands and
+    // other text metas left out, foreign text shown as is.
+    const auto expected = std::vector<std::pair<uint64_t, QString>>{
+        {0, QStringLiteral("Intro")},
+        {2 * bar, QStringLiteral("Verse A")},
+        {4 * bar, QStringLiteral("Bridge") + QString(66, QLatin1Char('x'))},
+        {5 * bar, QStringLiteral("Ch\x01orus")},
+        {6 * bar, QStringLiteral("Other chunk")},
+        {7 * bar, QStringLiteral("Dup second")},
+    };
+    const auto read = markerList(doc);
+    check(read == expected, "markers() did not read the injected markers as expected");
+    if (read != expected) {
+        for (const auto &m : read)
+            std::fprintf(stderr, "  read %llu \"%s\"\n", (unsigned long long)m.first,
+                         qUtf8Printable(m.second));
+    }
+    check(doc.loopTick(false) != UINT64_MAX && !doc.findMarker(doc.loopTick(false), nullptr),
+          "the song's loop start ([ as a Marker meta) reads as a song marker");
+    check(doc.smf().write() == injectedBytes, "an untouched file with markers did not write back "
+                                              "byte for byte");
+
+    // M3 text rules.
+    const struct {
+        QString text;
+        MarkerTextError error;
+    } rules[] = {
+        {QStringLiteral("["), MarkerTextError::LoopCommand},
+        {QStringLiteral("]"), MarkerTextError::LoopCommand},
+        {QStringLiteral("]["), MarkerTextError::LoopCommand},
+        {QStringLiteral(":"), MarkerTextError::LoopCommand},
+        {QStringLiteral("  [ "), MarkerTextError::LoopCommand},
+        {QStringLiteral("[") + QString(31, QLatin1Char(' ')) + QStringLiteral("x"),
+         MarkerTextError::LoopCommand},
+        {QString(), MarkerTextError::Empty},
+        {QStringLiteral(" \t "), MarkerTextError::Empty},
+        {QString(65, QLatin1Char('a')), MarkerTextError::TooLong},
+        {QStringLiteral("a\x01z"), MarkerTextError::Unprintable},
+        {QString::fromUtf8("\xE6\x97\xA5\xE6\x9C\xAC"), MarkerTextError::Unprintable},
+        {QStringLiteral("Am7"), MarkerTextError::None},
+        {QString::fromUtf8("Caf\xC3\xA9 [x]"), MarkerTextError::None},
+        {QString(64, QLatin1Char('a')), MarkerTextError::None},
+        {QStringLiteral("[x"), MarkerTextError::None},
+    };
+    for (const auto &rule : rules) {
+        if (!check(SongDocument::markerTextError(rule.text) == rule.error,
+                   "markerTextError misjudged a label"))
+            std::fprintf(stderr, "  label \"%s\"\n", qUtf8Printable(rule.text));
+        if (rule.error != MarkerTextError::None) {
+            const int before = undo->index();
+            const QByteArray bytes = doc.smf().write();
+            check(!doc.setMarker(9 * bar, rule.text) && undo->index() == before &&
+                      doc.smf().write() == bytes,
+                  "setMarker wrote a refused label");
+        }
+    }
+
+    // Rename in place: one undo step, every other event untouched; undo is
+    // byte for byte.
+    {
+        const int before = undo->index();
+        check(doc.setMarker(2 * bar, QStringLiteral("  Verse B ")) && undo->index() == before + 1,
+              "renaming a marker was not one undo step");
+        check(markerText(doc, 2 * bar) == QStringLiteral("Verse B"),
+              "the renamed marker does not read its trimmed new text");
+        bool othersSame = doc.smf().tracks.size() == injected.tracks.size();
+        for (size_t t = 0; othersSame && t < injected.tracks.size(); t++) {
+            const auto &a = injected.tracks[t].events;
+            const auto &b = doc.smf().tracks[t].events;
+            othersSame =
+                a.size() == b.size() && injected.tracks[t].endTick == doc.smf().tracks[t].endTick;
+            for (size_t i = 0; othersSame && i < a.size(); i++) {
+                if (a[i] == b[i])
+                    continue;
+                othersSame = a[i].metaType == 0x06 && a[i].tick == 2 * bar &&
+                             b[i].blob == QByteArray("Verse B");
+            }
+        }
+        check(othersSame, "a rename changed anything but the renamed marker's text");
+        check(!doc.setMarker(2 * bar, QStringLiteral("Verse B")) && undo->index() == before + 1,
+              "an unchanged rename pushed a command");
+        undo->undo();
+        check(doc.smf().write() == injectedBytes, "undoing a rename did not restore the bytes");
+        undo->redo();
+        check(markerText(doc, 2 * bar) == QStringLiteral("Verse B"), "redoing a rename failed");
+        undo->undo();
+    }
+
+    // Add: chunk 0, one undo step; at an occupied tick it renames (M2).
+    {
+        const int before = undo->index();
+        const size_t count = doc.markers().size();
+        check(doc.setMarker(9 * bar, QStringLiteral("Chorus")) && undo->index() == before + 1 &&
+                  doc.markers().size() == count + 1,
+              "adding a marker was not one undo step");
+        DocMarker added;
+        check(doc.findMarker(9 * bar, &added) && added.smfTrack == 0 &&
+                  doc.smf().tracks[0].events[added.index].metaType == 0x06,
+              "a new marker is not a Marker meta in chunk 0");
+        check(doc.setMarker(9 * bar, QStringLiteral("Chorus 2")) &&
+                  doc.markers().size() == count + 1 && markerEventsAt(doc, 9 * bar) == 1,
+              "adding at an occupied tick did not rename the marker there");
+        check(ticksUnique(doc), "markers share a tick after adding");
+        undo->undo();
+        undo->undo();
+        check(doc.markers().size() == count && doc.smf().write() == injectedBytes,
+              "undoing an add did not restore the bytes");
+        undo->redo();
+        check(markerText(doc, 9 * bar) == QStringLiteral("Chorus"), "redoing an add failed");
+    }
+
+    // Move: refused onto another marker; one undo step; takes every marker
+    // at the tick.
+    {
+        int before = undo->index();
+        check(!doc.moveMarker(9 * bar, 2 * bar) && undo->index() == before,
+              "a move onto another marker was not refused");
+        check(!doc.moveMarker(8 * bar, 10 * bar) && undo->index() == before,
+              "moving a tick with no marker pushed a command");
+        check(doc.moveMarker(9 * bar, 10 * bar) && undo->index() == before + 1 &&
+                  !doc.findMarker(9 * bar, nullptr) &&
+                  markerText(doc, 10 * bar) == QStringLiteral("Chorus"),
+              "moving a marker failed");
+        undo->undo();
+        check(markerText(doc, 9 * bar) == QStringLiteral("Chorus") &&
+                  !doc.findMarker(10 * bar, nullptr),
+              "undoing a move failed");
+        undo->redo();
+        check(markerText(doc, 10 * bar) == QStringLiteral("Chorus"), "redoing a move failed");
+        before = undo->index();
+        check(doc.moveMarker(7 * bar, 11 * bar) && markerEventsAt(doc, 7 * bar) == 0 &&
+                  markerEventsAt(doc, 11 * bar) == 2 &&
+                  markerText(doc, 11 * bar) == QStringLiteral("Dup second"),
+              "a move did not take every marker at its tick");
+        undo->undo();
+        check(markerEventsAt(doc, 7 * bar) == 2, "undoing a shared-tick move failed");
+    }
+
+    // Delete: every marker at the tick, one undo step.
+    {
+        const int before = undo->index();
+        check(doc.deleteMarker(7 * bar) && undo->index() == before + 1 &&
+                  markerEventsAt(doc, 7 * bar) == 0,
+              "deleting did not remove every marker at the tick");
+        check(!doc.deleteMarker(7 * bar) && undo->index() == before + 1,
+              "deleting nothing pushed a command");
+        undo->undo();
+        check(markerEventsAt(doc, 7 * bar) == 2, "undoing a delete failed");
+        undo->redo();
+        undo->undo();
+    }
+    undo->undo(); // the Chorus move
+    undo->undo(); // the Chorus add
+    check(doc.smf().write() == injectedBytes, "the edits above did not all undo");
+
+    // Never past the song end: an insert there would grow the chunk's end,
+    // and mid2agb would build a longer song.
+    {
+        const auto ends = [&] {
+            std::vector<uint64_t> out;
+            for (const SmfTrack &track : doc.smf().tracks)
+                out.push_back(track.endTick);
+            return out;
+        };
+        const std::vector<uint64_t> endsBefore = ends();
+        const uint64_t limit = doc.markerTickLimit();
+        check(limit == injected.tracks[0].endTick && limit > 7 * bar,
+              "markerTickLimit is not chunk 0's end");
+        const int before = undo->index();
+        check(!doc.setMarker(limit + 1, QStringLiteral("Past")) &&
+                  !doc.setMarker(limit + 4 * bar, QStringLiteral("Far past")) &&
+                  undo->index() == before && ends() == endsBefore,
+              "a marker was added past the song end");
+        check(!doc.moveMarker(2 * bar, limit + 1) && undo->index() == before &&
+                  markerText(doc, 2 * bar) == QStringLiteral("Verse A") && ends() == endsBefore,
+              "a marker moved past the song end");
+        check(doc.setMarker(limit, QStringLiteral("At the end")) && ends() == endsBefore,
+              "adding at the song end failed or moved an end");
+        check(doc.deleteMarker(limit) && ends() == endsBefore && doc.smf().write() == injectedBytes,
+              "adding and deleting a marker at the song end changed the file");
+        check(doc.moveMarker(7 * bar, limit) && ends() == endsBefore &&
+                  doc.moveMarker(limit, 7 * bar) && ends() == endsBefore &&
+                  markerEventsAt(doc, 7 * bar) == 2,
+              "moving markers to the song end and back changed an end");
+        while (undo->index() > before)
+            undo->undo();
+        check(doc.smf().write() == injectedBytes, "the song-end edits did not all undo");
+    }
+
+    // M8: whole-song ripples move markers; track- and lane-scoped ones
+    // never do.
+    const auto before = markerList(doc);
+    {
+        RippleScope whole;
+        whole.wholeSong = true;
+        check(doc.insertTimeRange(3 * bar, bar, whole), "the whole-song insert pushed nothing");
+        auto want = before;
+        for (auto &m : want) {
+            if (m.first >= 3 * bar)
+                m.first += bar;
+        }
+        check(markerList(doc) == want, "a whole-song insert did not shift the later markers");
+        doc.undoStack()->undo();
+        check(doc.insertTimeRange(0, bar, whole) && markerText(doc, 0) == QStringLiteral("Intro") &&
+                  markerText(doc, 3 * bar) == QStringLiteral("Verse A"),
+              "a whole-song insert at tick 0 moved the tick-0 marker, or not the rest");
+        doc.undoStack()->undo();
+
+        RippleScope track;
+        track.tracks = {0};
+        check(doc.insertTimeRange(3 * bar, bar, track) && markerList(doc) == before,
+              "a track-scoped insert moved a marker");
+        doc.undoStack()->undo();
+        check(doc.removeTimeRange(3 * bar, 6 * bar, track) && markerList(doc) == before,
+              "a track-scoped delete moved or removed a marker");
+        doc.undoStack()->undo();
+        RippleScope tempo;
+        tempo.lanes = {{-1, DOC_CC_TEMPO}};
+        const int tempoUndo = doc.undoStack()->index();
+        doc.removeTimeRange(0, 6 * bar, tempo);
+        check(markerList(doc) == before, "a tempo-lane delete moved or removed a marker");
+        while (doc.undoStack()->index() > tempoUndo)
+            doc.undoStack()->undo();
+        const auto loopCommandsAt = [&](uint64_t tick, const QByteArray &text) {
+            int n = 0;
+            for (const SmfTrack &track : doc.smf().tracks) {
+                for (const SmfEvent &ev : track.events)
+                    n += ev.tick == tick && ev.isMeta() && ev.metaType == 0x06 && ev.blob == text;
+            }
+            return n;
+        };
+        check(loopCommandsAt(3 * bar, ":") == 1, "the injected \":\" is not where expected");
+
+        // [3 bars, 6 bars + 1): Bridge (4) and Ch.orus (5) inside, Other
+        // chunk (6) inside too; Other chunk's region runs on past the cut,
+        // so it moves to the seam; the rest shift left.
+        const uint64_t s = 3 * bar, e = 6 * bar + 1;
+        check(doc.removeTimeRange(s, e, whole), "the whole-song delete pushed nothing");
+        const auto want2 = std::vector<std::pair<uint64_t, QString>>{
+            {0, QStringLiteral("Intro")},
+            {2 * bar, QStringLiteral("Verse A")},
+            {s, QStringLiteral("Other chunk")},
+            {7 * bar - (e - s), QStringLiteral("Dup second")},
+        };
+        check(markerList(doc) == want2,
+              "a whole-song delete did not drop the covered markers, rescue the last to the seam "
+              "and shift the rest");
+        check(ticksUnique(doc) && markerEventsAt(doc, s) == 1,
+              "a whole-song delete stacked markers on one tick");
+        // The ":" loop command (at the span's start) is not the marker
+        // stream's: it stays, at the seam.
+        check(loopCommandsAt(s, ":") == 1, "a whole-song delete lost or moved a loop command");
+        doc.undoStack()->undo();
+        // From tick 0: Intro goes, Verse A's region runs past the cut and
+        // takes tick 0.
+        {
+            const uint64_t e0 = 2 * bar + 1;
+            check(doc.removeTimeRange(0, e0, whole), "the whole-song delete from 0 pushed nothing");
+            const auto list = markerList(doc);
+            check(list.size() == before.size() - 1 && list[0].first == 0 &&
+                      list[0].second == QStringLiteral("Verse A") &&
+                      list[1].first == 4 * bar - e0 && ticksUnique(doc),
+                  "a whole-song delete from tick 0 did not rescue the region running past it");
+            doc.undoStack()->undo();
+        }
+        // Up to the song end: nothing runs on past it, nothing is rescued
+        // (no zero-length marker at the new end).
+        {
+            uint64_t songEnd = 0;
+            for (const SmfTrack &track : doc.smf().tracks)
+                songEnd = std::max(songEnd, track.endTick);
+            check(doc.removeTimeRange(6 * bar + 1, songEnd, whole),
+                  "the whole-song delete to the end pushed nothing");
+            auto want = before;
+            want.pop_back(); // Dup second (7 bars)
+            check(markerList(doc) == want,
+                  "a whole-song delete reaching the song end rescued a marker to the seam");
+            doc.undoStack()->undo();
+        }
+        // A marker exactly at the span's end lands on the seam itself.
+        check(doc.removeTimeRange(4 * bar, 6 * bar, whole) &&
+                  markerText(doc, 4 * bar) == QStringLiteral("Other chunk") &&
+                  markerEventsAt(doc, 4 * bar) == 1,
+              "a marker at the delete's end did not win the seam");
+        doc.undoStack()->undo();
+        check(doc.smf().write() == injectedBytes, "the ripples did not all undo");
+    }
+
+    // Save and reload: the markers survive, the file's other bytes too.
+    {
+        check(doc.setMarker(9 * bar, QStringLiteral("Outro")), "adding before the save failed");
+        QString saveError;
+        check(doc.save(&saveError), "saving the song failed");
+        SongDocument reloaded;
+        check(reloaded.load(info, &error) &&
+                  markerText(reloaded, 9 * bar) == QStringLiteral("Outro") &&
+                  markerList(reloaded).size() == expected.size() + 1 &&
+                  reloaded.smf().write() == doc.smf().write(),
+              "a saved marker did not reload, or the file changed on reload");
+    }
+}
+
+// Move Track / Delete Track keep the markers (in chunk 0).
+void checkTrackOps(const SongInfo &info)
+{
+    SmfFile smf;
+    smf.division = 24;
+    smf.tracks.resize(3);
+    // Chunk 0 is a track (channel 0) and the conductor; chunks 1-2 tracks.
+    for (int c = 0; c < 3; c++) {
+        SmfTrack &tr = smf.tracks[size_t(c)];
+        SmfEvent pc;
+        pc.status = uint8_t(0xC0 | c);
+        pc.data0 = 1;
+        tr.events.push_back(pc);
+        for (int n = 0; n < 4; n++) {
+            SmfEvent on;
+            on.tick = uint64_t(n) * 96;
+            on.status = uint8_t(0x90 | c);
+            on.data0 = uint8_t(60 + c);
+            on.data1 = 100;
+            SmfEvent off = on;
+            off.tick += 48;
+            off.data1 = 0;
+            insertEvent(tr, on);
+            insertEvent(tr, off);
+        }
+        tr.endTick = 384;
+    }
+    insertEvent(smf.tracks[0], textMeta(0, 0x06, "A"));
+    insertEvent(smf.tracks[0], textMeta(96, 0x06, "B"));
+    insertEvent(smf.tracks[1], textMeta(192, 0x06, "C"));
+    // Chunk ends 432 / 384 / 480: the marker limit is chunk 0's (the seq
+    // chunk mid2agb stretches every track to), not the latest one.
+    smf.tracks[0].endTick = 432;
+    smf.tracks[2].endTick = 480;
+    SongInfo draft = info;
+    draft.hasCfg = false;
+    QString error;
+    SongDocument doc;
+    if (!check(doc.loadDraft(smf, draft, &error), "the synthetic song did not load"))
+        return;
+    const auto before = markerList(doc);
+    check(before.size() == 3, "the synthetic song's markers did not read");
+    const auto allInChunk0 = [&] {
+        for (size_t t = 1; t < doc.smf().tracks.size(); t++) {
+            for (const SmfEvent &ev : doc.smf().tracks[t].events) {
+                if (metaIsSongMarker(ev) && ev.blob != QByteArray("C"))
+                    return false;
+            }
+        }
+        return true;
+    };
+    check(doc.moveTrack(0, 2) && markerList(doc) == before && allInChunk0(),
+          "moving the first track took its markers along");
+    doc.undoStack()->undo();
+    check(doc.markerTickLimit() == 432 && !doc.setMarker(460, QStringLiteral("Late")) &&
+              markerList(doc) == before && doc.smf().tracks[0].endTick == 432,
+          "a marker was added past chunk 0's end (inside a later chunk's)");
+    // A marker never moves past its own chunk's end (chunk 1: 384).
+    check(!doc.moveMarker(192, 420) && markerList(doc) == before && doc.moveMarker(96, 420) &&
+              doc.smf().tracks[0].endTick == 432 && doc.smf().tracks[1].endTick == 384,
+          "a move past the marker's own chunk end was not refused");
+    doc.undoStack()->undo();
+    const auto nonMarkers = [&](size_t chunk) {
+        std::vector<SmfEvent> out;
+        for (const SmfEvent &ev : doc.smf().tracks[chunk].events) {
+            if (!metaIsSongMarker(ev))
+                out.push_back(ev);
+        }
+        return out;
+    };
+    const std::vector<SmfEvent> chunk0Others = nonMarkers(0);
+    int chunk1Track = -1;
+    for (int t = 0; t < doc.engineTrackCount(); t++) {
+        if (doc.smfTrackFor(t) == 1)
+            chunk1Track = t;
+    }
+    doc.deleteTrack(chunk1Track);
+    check(markerList(doc) == before, "deleting a track lost a marker in its chunk");
+    bool rescued = false;
+    for (const SmfEvent &ev : doc.smf().tracks[0].events)
+        rescued = rescued || (ev.tick == 192 && metaIsSongMarker(ev) && ev.blob == "C");
+    check(rescued && nonMarkers(0) == chunk0Others,
+          "Delete Track did not rescue the marker into chunk 0, or touched chunk 0's events");
+    doc.undoStack()->undo();
+    check(markerList(doc) == before, "undoing the track delete changed the markers");
+}
+
+// --------------------------------------------------------------- strip
+
+void checkStrip(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "the song did not load for the strip"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    QStringList status;
+    QObject::connect(&view, &SongView::statusMessage, &view,
+                     [&](const QString &text) { status << text; });
+    std::vector<bool> visRequests;
+    QObject::connect(&view, &SongView::markersVisibilityRequested, &view,
+                     [&](bool on) { visRequests.push_back(on); });
+    view.setGridMinDenom(4); // quarter-note drawn grid, eighth-note snaps
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    QWidget *ruler = view.findChild<QWidget *>(QStringLiteral("timeRuler"));
+    if (!check(strip && ruler, "the marker strip or the ruler is missing"))
+        return;
+    check(view.markersVisible() && strip->isVisible() && strip->height() > 0,
+          "the strip is not shown by default");
+    check(strip->mapTo(&view, QPoint(0, 0)).y() ==
+              ruler->mapTo(&view, QPoint(0, 0)).y() + ruler->height(),
+          "the strip is not directly under the ruler");
+    QUndoStack *undo = doc.undoStack();
+    const qreal dpr = strip->devicePixelRatioF();
+    const auto xOf = [&](uint64_t tick) { return view.displayX(double(tick), kGutterW, dpr); };
+    const qreal midY = strip->height() / 2.0;
+    const auto editor = [&] {
+        return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+    };
+    const auto editorOpen = [&] { return editor() && !editor()->isHidden(); };
+
+    // Bands follow the markers and paint in the band colour.
+    std::vector<MarkerBand> bands = view.markerBands();
+    check(bands.size() == view.markers().size() && bands.size() == 6,
+          "the strip's bands do not match the markers");
+    for (size_t i = 0; i < bands.size(); i++) {
+        check(bands[i].x0 == xOf(bands[i].tick) &&
+                  bands[i].endTick ==
+                      (i + 1 < bands.size() ? bands[i + 1].tick : view.markerSongEndTick()),
+              "a band's edges are not its marker's region");
+    }
+    if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+        check(verse->label == QStringLiteral("Verse A"),
+              "a roomy band does not show its whole label");
+        const QImage image = strip->grab().toImage();
+        const QColor fill = themes::color(themes::Role::song_view_marker_band);
+        const QColor chrome = themes::color(themes::Role::song_view_timeline_chrome_background);
+        const QPoint probe(int(verse->x1) - 4, int(midY));
+        check(QColor(image.pixel(probe)) == fill && fill != chrome,
+              "a region does not paint in the marker band colour");
+        const QPoint edgeProbe(int(verse->x0), int(midY));
+        check(QColor(image.pixel(edgeProbe)) == themes::color(themes::Role::song_view_marker_edge),
+              "a region's left edge does not paint in the edge colour");
+    }
+
+    // Double-click inside a region (off labels and edges): add at the
+    // snapped grid line through the editor; Return commits as one step.
+    {
+        const qreal x = xOf(2 * bar) + 0.6 * (xOf(3 * bar) - xOf(2 * bar)) + 3;
+        const uint64_t want = view.snapTick(view.tickAtContentX(x - kGutterW));
+        check(want > 2 * bar && want < 4 * bar && !doc.findMarker(want, nullptr),
+              "the add probe is not inside the Verse region");
+        const int before = undo->index();
+        doubleClick(strip, QPointF(x, midY));
+        check(editorOpen() && editor()->text().isEmpty(),
+              "double-clicking an empty spot did not open an empty editor");
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Pre-chorus"));
+            key(editor(), Qt::Key_Return);
+        }
+        check(!editorOpen() && markerText(doc, want) == QStringLiteral("Pre-chorus") &&
+                  undo->index() == before + 1,
+              "Return did not add the named marker at the snapped tick as one step");
+        undo->undo();
+        // Escape writes nothing.
+        doubleClick(strip, QPointF(x, midY));
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Nope"));
+            key(editor(), Qt::Key_Escape);
+        }
+        check(!editorOpen() && !doc.findMarker(want, nullptr) && undo->index() == before,
+              "Escape in the editor wrote a marker");
+        // A refused label is announced and writes nothing.
+        status.clear();
+        doubleClick(strip, QPointF(x, midY));
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("]["));
+            key(editor(), Qt::Key_Return);
+        }
+        check(!doc.findMarker(want, nullptr) && undo->index() == before && !status.isEmpty() &&
+                  status.last().contains(QStringLiteral("loop")),
+              "a loop-command label was not refused with a message");
+    }
+
+    // The open editor follows its marker when the view scrolls or zooms
+    // (placed from the view change, not from paint).
+    {
+        bands = view.markerBands();
+        if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+            doubleClick(strip, verse->labelRect.center());
+            const int x0 = editorOpen() ? editor()->x() : -1;
+            view.zoomAroundContentX(2.0, 0.0);
+            const int x1 = editorOpen() ? editor()->x() : -1;
+            check(editorOpen() && x1 != x0 && std::abs(x1 - int(std::round(xOf(2 * bar)))) <= 1,
+                  "the open editor did not follow a zoom");
+            view.zoomAroundContentX(0.5, 0.0);
+            if (editorOpen())
+                key(editor(), Qt::Key_Escape);
+        }
+    }
+
+    // Double-click a label: rename it.
+    bands = view.markerBands();
+    if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+        doubleClick(strip, verse->labelRect.center());
+        check(editorOpen() && editor()->text() == QStringLiteral("Verse A"),
+              "double-clicking a label did not open the editor on its text");
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Verse 1"));
+            key(editor(), Qt::Key_Return);
+        }
+        check(markerText(doc, 2 * bar) == QStringLiteral("Verse 1") && view.markers().size() == 6,
+              "renaming through the editor failed");
+    }
+
+    // Drag an edge: snapped, Alt on the clock grid, never onto a marker.
+    bands = view.markerBands();
+    if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+        const qreal toX = xOf(2 * bar) + 0.35 * (xOf(3 * bar) - xOf(2 * bar)) + 2;
+        const uint64_t want = view.snapTick(view.tickAtContentX(toX - kGutterW));
+        const int before = undo->index();
+        drag(strip, QPointF(verse->x0, midY), QPointF(toX, midY));
+        check(want != 2 * bar && markerText(doc, want) == QStringLiteral("Verse 1") &&
+                  !doc.findMarker(2 * bar, nullptr) && undo->index() == before + 1,
+              "dragging an edge did not move the marker to the snapped tick in one step");
+        undo->undo();
+        // Alt: the clock grid.
+        const qreal altX = xOf(2 * bar) + 13.3;
+        const uint64_t fine = view.snapTick(view.tickAtContentX(altX - kGutterW), true);
+        drag(strip, QPointF(xOf(2 * bar), midY), QPointF(altX, midY), Qt::AltModifier);
+        check(markerText(doc, fine) == QStringLiteral("Verse 1") && fine % doc.ticksPerClock() == 0,
+              "an Alt drag did not land on the clock grid");
+        undo->undo();
+        // Onto Intro's tick (0): never lands there; the release lands on
+        // the last free tick the drag passed (its midpoint).
+        const qreal midX = (xOf(2 * bar) + xOf(0)) / 2;
+        const uint64_t lastFree = view.snapTick(view.tickAtContentX(midX - kGutterW));
+        drag(strip, QPointF(xOf(2 * bar), midY), QPointF(xOf(0), midY));
+        check(markerText(doc, 0) == QStringLiteral("Intro") && ticksUnique(doc) &&
+                  view.markers().size() == 6,
+              "an edge drag landed on another marker");
+        check(lastFree > 0 && lastFree < 2 * bar &&
+                  markerText(doc, lastFree) == QStringLiteral("Verse 1"),
+              "a drag onto another marker did not land on the last free tick");
+        if (!doc.findMarker(2 * bar, nullptr))
+            undo->undo();
+    }
+
+    // Never past the song end: a drag clamps to it, Add marker here is off
+    // past it, a double-click there adds nothing and says why.
+    {
+        const auto ends = [&] {
+            std::vector<uint64_t> out;
+            for (const SmfTrack &track : doc.smf().tracks)
+                out.push_back(track.endTick);
+            return out;
+        };
+        const std::vector<uint64_t> endsBefore = ends();
+        const uint64_t limit = doc.markerTickLimit();
+        view.zoomAroundContentX(0.25, 0.0); // the whole song on screen
+        view.goToStart();
+        const qreal pastX = std::min(qreal(strip->width() - 4), xOf(limit) + 60);
+        check(xOf(limit) + 20 < pastX, "the song end is not on screen for the clamp checks");
+        const int before = undo->index();
+        drag(strip, QPointF(xOf(7 * bar), midY), QPointF(pastX, midY));
+        check(markerText(doc, limit) == QStringLiteral("Dup second") && ends() == endsBefore &&
+                  undo->index() == before + 1,
+              "a drag past the song end did not clamp to the end");
+        undo->undo();
+        check(ends() == endsBefore && markerEventsAt(doc, 7 * bar) == 2,
+              "undoing the clamped drag failed");
+
+        bool found = true;
+        QStringList texts;
+        pickNextMenuAction(QStringLiteral("Add marker here"), &found, &texts);
+        contextMenu(strip, QPointF(pastX, midY));
+        QCoreApplication::processEvents();
+        check(!found && !texts.isEmpty() && texts[0].startsWith(QStringLiteral("Add marker here")),
+              "Add marker here is enabled past the song end");
+
+        status.clear();
+        const size_t count = doc.markers().size();
+        doubleClick(strip, QPointF(pastX, midY));
+        check(!editorOpen() && doc.markers().size() == count && undo->index() == before &&
+                  !status.isEmpty() && status.last().contains(QStringLiteral("end")),
+              "a double-click past the song end opened the editor or said nothing");
+        view.zoomAroundContentX(4.0, 0.0);
+        view.goToStart();
+    }
+
+    // Opening the editor on a foreign marker and leaving it untouched
+    // writes nothing: not the 64-character cut of the long name, not the
+    // control byte the text rules refuse (and no refusal message).
+    // (Menus above took the activation; focus moves need it back.)
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    for (uint64_t tick : {4 * bar, 5 * bar}) {
+        bands = view.markerBands();
+        const MarkerBand *band = bandAt(bands, tick);
+        if (!check(band && !band->label.isEmpty(), "a foreign marker's band has no label"))
+            continue;
+        const QByteArray bytes = doc.smf().write();
+        const int before = undo->index();
+        status.clear();
+        doubleClick(strip, band->labelRect.center());
+        check(editorOpen(), "double-clicking a foreign label did not open the editor");
+        key(editor(), Qt::Key_Return);
+        check(!editorOpen() && doc.smf().write() == bytes && undo->index() == before &&
+                  status.isEmpty(),
+              "Return on an untouched foreign marker rewrote it");
+        doubleClick(strip, band->labelRect.center());
+        view.timelineSurfaces().roll.widget.setFocus();
+        QCoreApplication::processEvents();
+        check(!editorOpen() && doc.smf().write() == bytes && undo->index() == before &&
+                  status.isEmpty(),
+              "clicking away from an untouched foreign marker's editor rewrote it");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+    }
+
+    // The strip never keeps the keyboard from the roll: a click off the
+    // bands, Escape, or a cancelled new marker hand it back.
+    {
+        QWidget &roll = view.timelineSurfaces().roll.widget;
+        check(strip->focusPolicy() == Qt::NoFocus, "the strip takes click focus");
+        bands = view.markerBands();
+        const MarkerBand *verse = bandAt(bands, 2 * bar);
+        if (verse) {
+            click(strip, QPointF(verse->x1 - 5, midY));
+            check(QApplication::focusWidget() == strip,
+                  "clicking a marker did not give it the keyboard");
+            click(strip, QPointF(kGutterW / 2.0, midY));
+            check(QApplication::focusWidget() == &roll,
+                  "a click off the bands did not give the keyboard back to the roll");
+            click(strip, QPointF(verse->x1 - 5, midY));
+            key(strip, Qt::Key_Escape);
+            check(QApplication::focusWidget() == &roll,
+                  "Escape on a focused marker did not give the keyboard back to the roll");
+            // Another key on a focused marker is the roll's: Select All
+            // (handled in the roll itself) selects the notes.
+            click(strip, QPointF(verse->x1 - 5, midY));
+            check(view.selection().empty(), "notes were selected before Select All");
+            key(strip, Qt::Key_A, Qt::ControlModifier);
+            check(!view.selection().empty() && QApplication::focusWidget() == &roll,
+                  "Select All on a focused marker did not reach the roll");
+            view.clearSelection();
+            // Escape on a new marker's editor: no marker to focus, the roll
+            // gets the keyboard.
+            const QPointF empty(verse->x0 + 0.6 * (verse->x1 - verse->x0) + 3, midY);
+            doubleClick(strip, empty);
+            check(editorOpen() && editor()->text().isEmpty(), "no new-marker editor opened");
+            if (editorOpen())
+                key(editor(), Qt::Key_Escape);
+            check(QApplication::focusWidget() == &roll,
+                  "cancelling a new marker did not give the keyboard back to the roll");
+            view.goToStart();
+        }
+    }
+
+    // Click focuses a marker; F2 renames; Delete deletes.
+    bands = view.markerBands();
+    if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+        click(strip, QPointF(verse->x1 - 5, midY));
+        key(strip, Qt::Key_F2);
+        check(editorOpen() && editor()->text() == QStringLiteral("Verse 1"),
+              "F2 on a focused marker did not open its editor");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+        const int before = undo->index();
+        click(strip, QPointF(verse->x1 - 5, midY));
+        key(strip, Qt::Key_Delete);
+        check(!doc.findMarker(2 * bar, nullptr) && undo->index() == before + 1,
+              "Delete on a focused marker did not delete it in one step");
+        undo->undo();
+        check(markerText(doc, 2 * bar) == QStringLiteral("Verse 1"), "undoing the delete failed");
+    }
+
+    // The context menu.
+    bands = view.markerBands();
+    if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+        // Well inside the region: off the label, and not snapping onto the
+        // next marker.
+        const QPointF inVerse(verse->x0 + 0.7 * (verse->x1 - verse->x0) + 3, midY);
+        bool found = false;
+        QStringList texts;
+        pickNextMenuAction(QStringLiteral("Select region"), &found, &texts);
+        contextMenu(strip, inVerse);
+        QCoreApplication::processEvents();
+        check(found && view.timeSelection().startTick == 2 * bar &&
+                  view.timeSelection().endTick == verse->endTick,
+              "Select region did not select the marker's region");
+        check(texts.size() == 5 && texts[0].startsWith(QStringLiteral("Add marker here")) &&
+                  texts[1].startsWith(QStringLiteral("Rename")) &&
+                  texts[2].startsWith(QStringLiteral("Delete")),
+              "the marker menu does not offer Add / Rename / Delete / Select region / Hide");
+        view.clearTimeSelection();
+
+        pickNextMenuAction(QStringLiteral("Rename"), &found);
+        contextMenu(strip, inVerse);
+        QCoreApplication::processEvents();
+        check(found && editorOpen() && editor()->text() == QStringLiteral("Verse 1"),
+              "Rename did not open the editor on the marker");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+
+        const int before = undo->index();
+        pickNextMenuAction(QStringLiteral("Delete"), &found);
+        contextMenu(strip, inVerse);
+        QCoreApplication::processEvents();
+        check(found && !doc.findMarker(2 * bar, nullptr) && undo->index() == before + 1,
+              "Delete did not delete the marker in one step");
+        undo->undo();
+
+        const uint64_t addTick = view.snapTick(view.tickAtContentX(inVerse.x() - kGutterW));
+        pickNextMenuAction(QStringLiteral("Add marker here"), &found);
+        contextMenu(strip, inVerse);
+        QCoreApplication::processEvents();
+        check(found && editorOpen() && editor()->text().isEmpty(),
+              "Add marker here did not open an empty editor");
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Tag"));
+            key(editor(), Qt::Key_Return);
+        }
+        check(markerText(doc, addTick) == QStringLiteral("Tag"),
+              "Add marker here did not add at the snapped tick");
+        undo->undo();
+
+        visRequests.clear();
+        pickNextMenuAction(QStringLiteral("Hide Markers"), &found);
+        contextMenu(strip, inVerse);
+        QCoreApplication::processEvents();
+        check(found && visRequests == std::vector<bool>{false},
+              "Hide Markers did not ask to hide the strip");
+    }
+
+    // Shift+M at the edit cursor, from the roll; a hidden strip shows.
+    {
+        QWidget &roll = view.timelineSurfaces().roll.widget;
+        const uint64_t cursor = 8 * bar + 12;
+        view.setEditCursorTick(cursor);
+        view.setMarkersVisible(false);
+        visRequests.clear();
+        key(&roll, Qt::Key_M, Qt::ShiftModifier, QStringLiteral("M"));
+        check(view.markersVisible() && visRequests == std::vector<bool>{true},
+              "Shift+M did not show the hidden strip");
+        check(editorOpen() && editor()->text().isEmpty(),
+              "Shift+M did not open the editor at the edit cursor");
+        if (editorOpen()) {
+            editor()->setText(QStringLiteral("Outro"));
+            key(editor(), Qt::Key_Return);
+        }
+        check(markerText(doc, cursor) == QStringLiteral("Outro"),
+              "Shift+M did not add the marker at the edit cursor");
+        key(&roll, Qt::Key_M, Qt::ShiftModifier, QStringLiteral("M"));
+        check(editorOpen() && editor()->text() == QStringLiteral("Outro"),
+              "Shift+M on a marker's tick did not open it for renaming");
+        if (editorOpen())
+            key(editor(), Qt::Key_Escape);
+        undo->undo();
+    }
+
+    // Elision: a long name in a narrow band, a band too narrow for text.
+    {
+        view.goToStart(); // Shift+M scrolled to the edit cursor
+        // One beat for the long name (32 px), two ticks for the tiny one.
+        check(doc.setMarker(2 * bar + 24, QStringLiteral("A rather long section name")) &&
+                  doc.setMarker(2 * bar + 48, QStringLiteral("Tiny")) &&
+                  doc.setMarker(2 * bar + 50, QStringLiteral("After tiny")),
+              "the elision markers did not add");
+        bands = view.markerBands();
+        const QFontMetricsF fm(typography::caption(strip->font()));
+        const MarkerBand *longBand = bandAt(bands, 2 * bar + 24);
+        const MarkerBand *tiny = bandAt(bands, 2 * bar + 48);
+        check(longBand && longBand->label != longBand->text &&
+                  longBand->label.endsWith(QChar(0x2026)) &&
+                  longBand->labelRect.right() <= longBand->x1,
+              "a long name was not elided inside its band");
+
+        check(tiny && tiny->x1 - tiny->x0 < fm.horizontalAdvance(QStringLiteral("T\u2026")) &&
+                  tiny->label.isEmpty(),
+              "a band too narrow for text still shows a label");
+        // Room for an ellipsis but not a letter and one: no lone "…".
+        {
+            const qreal inset = layout::space(layout::Space::One);
+            const qreal want = fm.horizontalAdvance(QStringLiteral("\u2026")) + 2 + 2 * inset;
+            const uint64_t at = 2 * bar + 50;
+            const uint64_t span = uint64_t(std::ceil(want / view.pxPerTick()));
+            check(doc.setMarker(at + span, QStringLiteral("After narrow")),
+                  "the narrow band's end marker did not add");
+            bands = view.markerBands();
+            const MarkerBand *narrow = bandAt(bands, at);
+            check(narrow &&
+                      narrow->x1 - narrow->x0 - 2 * inset >=
+                          fm.horizontalAdvance(QStringLiteral("\u2026")) &&
+                      narrow->x1 - narrow->x0 - 2 * inset <
+                          fm.horizontalAdvance(QStringLiteral("A\u2026")) &&
+                      narrow->label.isEmpty(),
+                  "a band with room for only an ellipsis shows one");
+            undo->undo();
+        }
+        for (double factor : {0.2, 0.05, 0.01}) {
+            view.zoomAroundContentX(factor, 0.0);
+            bands = view.markerBands();
+            bool fits = true;
+            for (size_t i = 0; i + 1 < bands.size(); i++) {
+                if (!bands[i].label.isEmpty() && bands[i].labelRect.right() > bands[i].x1)
+                    fits = false;
+            }
+            check(fits, "a zoomed-out label runs past its band");
+            check(!strip->grab().isNull(), "the zoomed-out strip did not paint");
+        }
+        view.resize(150, 400);
+        QCoreApplication::processEvents();
+        check(!strip->grab().isNull(), "a strip narrower than its gutter did not paint");
+        (void)view.markerBands();
+        view.resize(1280, 700);
+        QCoreApplication::processEvents();
+        undo->undo();
+        undo->undo();
+        undo->undo();
+    }
+
+    // PORYDAW_MARKER_SHOT=<png>: the view as checked, to look at.
+    const QString shot = qEnvironmentVariable("PORYDAW_MARKER_SHOT");
+    if (!shot.isEmpty()) {
+        // Back to the default zoom (32 px a beat) after the elision zoom.
+        view.zoomAroundContentX(32.0 / double(bar / 4) / view.pxPerTick(), 0.0);
+        view.goToStart();
+        doc.setMarker(2 * bar + 24, QStringLiteral("A rather long section name"));
+        doc.setMarker(2 * bar + 48, QStringLiteral("Tiny"));
+        doc.setMarker(2 * bar + 50, QStringLiteral("After tiny"));
+        bands = view.markerBands();
+        if (bands.size() > 2)
+            click(strip, QPointF(bands[1].x1 - 5, midY)); // a focused marker
+        view.grab().save(shot);
+        undo->undo();
+        undo->undo();
+        undo->undo();
+    }
+
+    // The document or the song goes away under an open editor or a live
+    // drag: nothing is written, nothing dangles (ASAN).
+    {
+        const QByteArray bytes = doc.smf().write();
+        const int before = undo->index();
+        bands = view.markerBands();
+        if (const MarkerBand *verse = bandAt(bands, 2 * bar)) {
+            const QPointF labelAt = verse->labelRect.center();
+            const qreal edgeX = verse->x0;
+            doubleClick(strip, labelAt);
+            if (editorOpen())
+                editor()->setText(QStringLiteral("Gone"));
+            view.setDocument(nullptr);
+            QCoreApplication::processEvents();
+            check(!editorOpen(), "the editor stayed open without a document");
+            (void)strip->grab();
+            view.setDocument(&doc);
+
+            doubleClick(strip, labelAt);
+            if (editorOpen())
+                editor()->setText(QStringLiteral("Gone"));
+            view.setSong(nullptr, nullptr);
+            QCoreApplication::processEvents();
+            check(!editorOpen(), "the editor stayed open without a song");
+            (void)strip->grab();
+            view.setSong(timeline.get(), nullptr);
+            view.setDocument(&doc);
+
+            sendMouse(strip, QEvent::MouseButtonPress, QPointF(edgeX, midY), Qt::LeftButton);
+            sendMouse(strip, QEvent::MouseMove, QPointF(edgeX + 40, midY), Qt::LeftButton);
+            view.setDocument(nullptr);
+            sendMouse(strip, QEvent::MouseMove, QPointF(edgeX + 60, midY), Qt::LeftButton);
+            sendMouse(strip, QEvent::MouseButtonRelease, QPointF(edgeX + 60, midY), Qt::LeftButton);
+            (void)strip->grab();
+            view.setDocument(&doc);
+
+            sendMouse(strip, QEvent::MouseButtonPress, QPointF(edgeX, midY), Qt::LeftButton);
+            sendMouse(strip, QEvent::MouseMove, QPointF(edgeX + 40, midY), Qt::LeftButton);
+            view.setSong(nullptr, nullptr);
+            sendMouse(strip, QEvent::MouseMove, QPointF(edgeX + 60, midY), Qt::LeftButton);
+            sendMouse(strip, QEvent::MouseButtonRelease, QPointF(edgeX + 60, midY), Qt::LeftButton);
+            (void)strip->grab();
+            view.setSong(timeline.get(), nullptr);
+            view.setDocument(&doc);
+            check(doc.smf().write() == bytes && undo->index() == before,
+                  "an edit or drag cut off by a song swap wrote something");
+        }
+    }
+
+    // A locked document opens no editor.
+    {
+        doc.setLocked(true);
+        bands = view.markerBands();
+        if (!bands.empty())
+            doubleClick(strip, QPointF(bands.front().x0, midY));
+        check(!editorOpen(), "a locked song opened the marker editor");
+        doc.setLocked(false);
+    }
+    view.setDocument(nullptr);
+}
+
+} // namespace
+
+bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
+{
+    check(!QSettings().contains(QStringLiteral("markerStrip")),
+          "the fresh settings store already holds markerStrip");
+    check(m_markersAction && m_markersAction->isCheckable() && m_markersAction->isChecked(),
+          "View → Markers is missing or not on by default");
+    const QList<QKeySequence> bound =
+        keymap::Registry::instance().bindings(QStringLiteral("markers.add_at_cursor"));
+    check(bound.size() == 1 && bound.front() == QKeySequence(QStringLiteral("Shift+M")),
+          "markers.add_at_cursor is not bound to Shift+M");
+    if (m_audioOk)
+        m_audio.holdDeviceForTest(true);
+    resize(1400, 900);
+    if (!check(openProjectDir(projectRoot, /*interactive=*/false), "the project failed to open"))
+        return false;
+    loadSongByLabel(songLabel);
+    if (!check(m_active && m_active->doc.label() == songLabel, "the song did not load"))
+        return false;
+    SongView &view = *m_active->view;
+    QWidget *strip = view.findChild<QWidget *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "the window's song view has no marker strip"))
+        return false;
+    QCoreApplication::processEvents();
+    check(view.markersVisible() && strip->isVisible(), "the strip is not shown by default");
+    m_markersAction->trigger();
+    QCoreApplication::processEvents();
+    check(!view.markersVisible() && !strip->isVisible() &&
+              !QSettings().value(QStringLiteral("markerStrip"), true).toBool(),
+          "View → Markers did not hide the strip, or did not persist");
+    emit view.markersVisibilityRequested(true);
+    QCoreApplication::processEvents();
+    check(m_markersAction->isChecked() && view.markersVisible() &&
+              QSettings().value(QStringLiteral("markerStrip"), false).toBool(),
+          "a show request from the strip did not check View → Markers");
+    emit view.markersVisibilityRequested(false);
+    QCoreApplication::processEvents();
+    check(!m_markersAction->isChecked() && !view.markersVisible(),
+          "the strip's own Hide did not uncheck View → Markers");
+    m_markersAction->trigger();
+    QCoreApplication::processEvents();
+    if (m_audioOk)
+        m_audio.holdDeviceForTest(false);
+    return g_failures == 0;
+}
+
+int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
+{
+    QTemporaryDir settingsDir;
+    if (!settingsDir.isValid()) {
+        std::fprintf(stderr, "markercheck: no temp dir for settings\n");
+        return 1;
+    }
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, settingsDir.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QStandardPaths::setTestModeEnabled(true);
+
+    DecompProject project;
+    QString error;
+    if (!project.open(projectRoot, &error)) {
+        std::fprintf(stderr, "markercheck: %s\n", qUtf8Printable(error));
+        return 1;
+    }
+    const SongInfo *info = nullptr;
+    for (const SongInfo &song : project.songs()) {
+        if (song.label == songLabel && song.isPlayable())
+            info = &song;
+    }
+    if (!info) {
+        std::fprintf(stderr, "markercheck: no playable song %s\n", qUtf8Printable(songLabel));
+        return 1;
+    }
+
+    // The song with foreign markers written in: chunk 0 Marker metas, a
+    // Text meta and a ":" (neither a marker), an over-long and a
+    // control-character label, one in chunk 1, two sharing a tick.
+    SmfFile smf;
+    if (!SmfFile::readFile(info->midPath, &smf, &error) || smf.tracks.size() < 2) {
+        std::fprintf(stderr, "markercheck: %s needs two chunks: %s\n", qUtf8Printable(songLabel),
+                     qUtf8Printable(error));
+        return 1;
+    }
+    const uint64_t bar = uint64_t(smf.division) * 4;
+    insertEvent(smf.tracks[0], textMeta(0, 0x06, "Intro"));
+    insertEvent(smf.tracks[0], textMeta(2 * bar, 0x06, "Verse A"));
+    insertEvent(smf.tracks[0], textMeta(2 * bar, 0x01, "not a marker"));
+    insertEvent(smf.tracks[0], textMeta(3 * bar, 0x06, ":"));
+    insertEvent(smf.tracks[0], textMeta(4 * bar, 0x06, "Bridge" + QByteArray(66, 'x')));
+    insertEvent(smf.tracks[0], textMeta(5 * bar, 0x06, QByteArray("Ch\x01orus")));
+    insertEvent(smf.tracks[1], textMeta(6 * bar, 0x06, "Other chunk"));
+    insertEvent(smf.tracks[0], textMeta(7 * bar, 0x06, "Dup first"));
+    insertEvent(smf.tracks[1], textMeta(7 * bar, 0x06, "Dup second"));
+    const QByteArray bytes = smf.write();
+    {
+        QFile out(info->midPath);
+        if (!out.open(QIODevice::WriteOnly) || out.write(bytes) != bytes.size()) {
+            std::fprintf(stderr, "markercheck: cannot write %s\n", qUtf8Printable(info->midPath));
+            return 1;
+        }
+    }
+    SmfFile reread;
+    SmfFile::read(bytes, &reread, &error);
+
+    QElapsedTimer timer;
+    timer.start();
+    checkDocument(*info, reread, bytes, bar);
+    checkTrackOps(*info);
+    // The strip runs on the file as injected (checkDocument saved one more
+    // marker; put the original back).
+    {
+        QFile out(info->midPath);
+        if (out.open(QIODevice::WriteOnly))
+            out.write(bytes);
+    }
+    checkStrip(*info, bar);
+    {
+        MainWindow window;
+        window.show();
+        window.runMarkerCheck(projectRoot, songLabel);
+    }
+    if (g_failures == 0)
+        std::printf("markercheck: OK (%lld ms)\n", (long long)timer.elapsed());
+    return g_failures ? 1 : 0;
+}

@@ -348,6 +348,27 @@ void checkDerivedThemes(Reporter &reporter)
                       "a dark derived CPU profile step is lost on the chrome");
     cpuProfileLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
                       "a light derived CPU profile step is lost on the chrome");
+    // The marker strip (docs/markers/PLAN.md M4): a band must stand off the
+    // chrome of the unlabelled span, its edge off the band, and its label
+    // stay readable on it.
+    auto markerLegible = [&](const themes::Theme &theme, const char *what) {
+        const auto chrome = theme.color(themes::Role::song_view_timeline_chrome_background);
+        const auto band = theme.color(themes::Role::song_view_marker_band);
+        const auto edge = theme.color(themes::Role::song_view_marker_edge);
+        const auto text = theme.color(themes::Role::song_view_primary_text);
+        reporter.check(themes::contrastRatio(band, chrome) >= 1.08 &&
+                           themes::contrastRatio(edge, band) >= 1.5 &&
+                           themes::contrastRatio(text, band) >= 4.5,
+                       what);
+    };
+    markerLegible(themes::vanilla(), "a Vanilla marker band is lost or unreadable");
+    markerLegible(themes::darkNeutralHigh(), "a Dark Neutral High marker band is lost or "
+                                             "unreadable");
+    markerLegible(themes::immaterial(), "an Immaterial marker band is lost or unreadable");
+    markerLegible(themes::derive(QColor("#2B2D31"), QColor("#66CCFF")),
+                  "a dark derived marker band is lost or unreadable");
+    markerLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
+                  "a light derived marker band is lost or unreadable");
     // The CPU dock: its status inks read on the window and on the status
     // bar's value field, the history's line on the chart's recessed
     // surface, and the track and the card stand apart from the window.

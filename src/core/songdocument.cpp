@@ -1997,6 +1997,35 @@ bool SongDocument::removeTimeRange(uint64_t startTick, uint64_t endTick, const R
         for (const DocTimeSig &sig : timeSigs())
             sigs.push_back({sig.smfTrack, sig.index, sig.tick});
         rippleStream(sigs);
+        // Song markers (docs/markers/PLAN.md M8): one stream too, so a
+        // deleted span takes its markers with it and the marker whose region
+        // runs on past the cut moves to the seam, keeping one per tick.
+        std::vector<StreamPt> marks;
+        for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+            const auto &evs = m_smf.tracks[t].events;
+            for (size_t i = 0; i < evs.size(); i++) {
+                if (metaIsSongMarker(evs[i]))
+                    marks.push_back({int(t), i, evs[i].tick});
+            }
+        }
+        std::stable_sort(marks.begin(), marks.end(),
+                         [](const StreamPt &a, const StreamPt &b) { return a.tick < b.tick; });
+        uint64_t songEnd = 0;
+        for (const SmfTrack &track : m_smf.tracks)
+            songEnd = std::max(songEnd, track.endTick);
+        if (e >= songEnd) {
+            // The cut reaches the song end: no region runs on past it, so
+            // nothing is rescued (a marker at the new end would label
+            // nothing).
+            for (const StreamPt &pt : marks) {
+                if (pt.tick < s)
+                    taken[pt.smfTrack][pt.index] = true;
+                else
+                    removeEvent(pt.smfTrack, pt.index);
+            }
+        } else {
+            rippleStream(marks);
+        }
         // Every remaining meta and sysex — loop markers, text commands,
         // markers — is never deleted: inside the range it clamps to the
         // seam, past it it shifts left.
@@ -2408,6 +2437,152 @@ void SongDocument::deleteTimeSig(uint64_t tick)
     pushEdit(tr("delete time signature"), std::move(ops));
 }
 
+std::vector<DocMarker> SongDocument::markers() const
+{
+    std::vector<DocMarker> all;
+    for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+        const auto &evs = m_smf.tracks[t].events;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (!metaIsSongMarker(evs[i]))
+                continue;
+            all.push_back(
+                {int(t), i, evs[i].tick,
+                 QString::fromLatin1(evs[i].blob.constData(), int(evs[i].blob.size())).trimmed()});
+        }
+    }
+    std::stable_sort(all.begin(), all.end(),
+                     [](const DocMarker &a, const DocMarker &b) { return a.tick < b.tick; });
+    // One per tick: the last in chunk/event order wins (M2).
+    std::vector<DocMarker> out;
+    for (DocMarker &marker : all) {
+        if (!out.empty() && out.back().tick == marker.tick)
+            out.back() = std::move(marker);
+        else
+            out.push_back(std::move(marker));
+    }
+    return out;
+}
+
+bool SongDocument::findMarker(uint64_t tick, DocMarker *out) const
+{
+    for (const DocMarker &marker : markers()) {
+        if (marker.tick == tick) {
+            if (out)
+                *out = marker;
+            return true;
+        }
+    }
+    return false;
+}
+
+MarkerTextError SongDocument::markerTextError(const QString &text)
+{
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty())
+        return MarkerTextError::Empty;
+    if (trimmed.size() > kMarkerTextMax)
+        return MarkerTextError::TooLong;
+    for (const QChar c : trimmed) {
+        // Latin-1 printable: what every reader decodes the payload as.
+        const ushort u = c.unicode();
+        if (u < 0x20 || (u >= 0x7F && u < 0xA0) || u > 0xFF)
+            return MarkerTextError::Unprintable;
+    }
+    SmfEvent probe;
+    probe.status = 0xFF;
+    probe.metaType = 0x06;
+    probe.blob = trimmed.toLatin1();
+    if (metaIsLoopCommand(probe))
+        return MarkerTextError::LoopCommand;
+    return MarkerTextError::None;
+}
+
+uint64_t SongDocument::markerTickLimit() const
+{
+    return m_smf.tracks.empty() ? 0 : m_smf.tracks[0].endTick;
+}
+
+bool SongDocument::setMarker(uint64_t tick, const QString &text)
+{
+    if (m_smf.tracks.empty() || markerTextError(text) != MarkerTextError::None ||
+        tick > markerTickLimit())
+        return false;
+    const QString trimmed = text.trimmed();
+    DocMarker existing;
+    std::vector<EditOp> ops;
+    EditOp op;
+    const bool rename = findMarker(tick, &existing);
+    if (rename) {
+        if (existing.text == trimmed)
+            return false;
+        // In place: the marker keeps its chunk and its spot in the tick group.
+        op.type = EditOp::ModifyEvent;
+        op.smfTrack = existing.smfTrack;
+        op.index = existing.index;
+        op.event = m_smf.tracks[existing.smfTrack].events[existing.index];
+    } else {
+        // New markers go in the first chunk, the conductor, with the loop
+        // markers, tempo and time signatures.
+        op.type = EditOp::InsertEvent;
+        op.smfTrack = 0;
+        op.event.tick = tick;
+        op.event.status = 0xFF;
+        op.event.metaType = 0x06;
+    }
+    op.event.blob = trimmed.toLatin1();
+    ops.push_back(op);
+    pushEdit(rename ? tr("rename marker") : tr("add marker"), std::move(ops));
+    return true;
+}
+
+bool SongDocument::moveMarker(uint64_t fromTick, uint64_t toTick)
+{
+    if (fromTick == toTick || !findMarker(fromTick, nullptr) || findMarker(toTick, nullptr))
+        return false;
+    std::vector<EditOp> ops;
+    std::vector<EditOp> inserts;
+    for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+        const auto &evs = m_smf.tracks[t].events;
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (evs[i].tick != fromTick || !metaIsSongMarker(evs[i]))
+                continue;
+            // Never past its chunk's end (markerTickLimit's rule).
+            if (toTick > m_smf.tracks[t].endTick)
+                return false;
+            indices.push_back(i);
+            EditOp insert;
+            insert.type = EditOp::InsertEvent;
+            insert.smfTrack = int(t);
+            insert.event = evs[i];
+            insert.event.tick = toTick;
+            inserts.push_back(insert);
+        }
+        appendRemoveOps(ops, int(t), std::move(indices));
+    }
+    ops.insert(ops.end(), inserts.begin(), inserts.end());
+    pushEdit(tr("move marker"), std::move(ops));
+    return true;
+}
+
+bool SongDocument::deleteMarker(uint64_t tick)
+{
+    std::vector<EditOp> ops;
+    for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+        const auto &evs = m_smf.tracks[t].events;
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (evs[i].tick == tick && metaIsSongMarker(evs[i]))
+                indices.push_back(i);
+        }
+        appendRemoveOps(ops, int(t), std::move(indices));
+    }
+    if (ops.empty())
+        return false;
+    pushEdit(tr("delete marker"), std::move(ops));
+    return true;
+}
+
 int SongDocument::freeChannel() const
 {
     bool used[16] = {};
@@ -2514,6 +2689,17 @@ void SongDocument::appendDeleteTrackOps(std::vector<EditOp> &ops, int smfTrack) 
         // grid; move them to chunk 0 so the grid survives.
         for (const SmfEvent &ev : evs) {
             if (metaIsTimeSig(ev)) {
+                EditOp rescue;
+                rescue.type = EditOp::InsertEvent;
+                rescue.smfTrack = 0;
+                rescue.event = ev;
+                ops.push_back(rescue);
+            }
+        }
+        // Song markers label the whole song, not the track: they move to
+        // chunk 0 too.
+        for (const SmfEvent &ev : evs) {
+            if (metaIsSongMarker(ev)) {
                 EditOp rescue;
                 rescue.type = EditOp::InsertEvent;
                 rescue.smfTrack = 0;
@@ -2645,6 +2831,23 @@ bool nameIsLoopMarker(const QString &name)
     return smfTextIsMarker(name);
 }
 
+bool metaIsLoopCommand(const SmfEvent &ev)
+{
+    if (smfMetaIsMarker(ev))
+        return true;
+    if (!ev.isMeta() || ev.metaType < 0x01 || ev.metaType > 0x07)
+        return false;
+    // MidiTimeline::build reads loop markers from the first 32 bytes; a long
+    // label whose head trims to "[" plays as a loop start there.
+    const int len = std::min<int>(int(ev.blob.size()), 32);
+    return smfTextIsMarker(QString::fromLatin1(ev.blob.constData(), len).trimmed());
+}
+
+bool metaIsSongMarker(const SmfEvent &ev)
+{
+    return ev.isMeta() && ev.metaType == 0x06 && !metaIsLoopCommand(ev);
+}
+
 namespace {
 
 // Latin-1 (SMF text metas have no declared encoding), capped at 64 chars,
@@ -2738,7 +2941,8 @@ bool SongDocument::moveTrack(int engineTrack, int targetEngine)
     // mid2agb reads tempo, time signatures, and loop markers only from the
     // first chunk (so does the tempo lane). When the move changes which
     // chunk is first, those globals stay with position 0: strip them from
-    // the old seq chunk and re-insert into the new one. Everything else —
+    // the old seq chunk and re-insert into the new one, and so do the song
+    // markers (they label the song, not the track). Everything else —
     // channel events, the track's name meta — travels with its chunk.
     std::vector<SmfEvent> rescued;
     if (fromChunk == 0 || toChunk == 0) {
@@ -2763,7 +2967,8 @@ bool SongDocument::moveTrack(int engineTrack, int targetEngine)
                     nameSeen = true;
                 continue;
             }
-            if (metaIsTempo(ev) || metaIsTimeSig(ev) || smfMetaIsMarker(ev)) {
+            if (metaIsTempo(ev) || metaIsTimeSig(ev) || smfMetaIsMarker(ev) ||
+                metaIsSongMarker(ev)) {
                 indices.push_back(i);
                 rescued.push_back(ev);
             }
