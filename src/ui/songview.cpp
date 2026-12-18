@@ -8985,7 +8985,8 @@ class MarkerStrip : public TimelineSurface
         m_editNew = !doc->findMarker(tick, &existing);
         if (m_editNew && tick > doc->markerTickLimit()) {
             // Past the song end a marker would lengthen the built song.
-            m_sv->announce(SongView::tr("Markers can't go past the end of the song."));
+            m_sv->announce(
+                SongView::tr("Markers can't go past the end of the song's shortest track."));
             return;
         }
         m_editTick = tick;
@@ -9220,10 +9221,11 @@ class MarkerStrip : public TimelineSurface
             uint64_t tick = m_sv->snapTick(
                 m_sv->tickAtContentX(std::max(qreal(kGutterW), event->position().x()) - kGutterW),
                 event->modifiers() & Qt::AltModifier);
-            // Never past the song end, never onto another marker (M2): the
-            // preview holds its last free tick, so the release always lands.
+            // Never past where moveMarker lets this marker go, never onto
+            // another marker (M2): the preview holds its last free tick, so
+            // the release always lands.
             if (const SongDocument *doc = m_sv->document())
-                tick = std::min(tick, doc->markerTickLimit());
+                tick = std::min(tick, doc->markerMoveLimit(m_dragFrom));
             if (tick != m_dragTick && (tick == m_dragFrom || !markerAt(tick))) {
                 m_dragTick = tick;
                 invalidateContent();
@@ -11152,7 +11154,7 @@ bool SongView::editKeyAt(uint64_t tick)
     DocKeySig existing;
     const bool change = m_document->findKeySig(tick, &existing);
     if (!change && tick > m_document->markerTickLimit()) {
-        announce(tr("Keys can't go past the end of the song."));
+        announce(tr("Keys can't go past the end of the song's shortest track."));
         return false;
     }
     const SongKey initial = change ? existing.key : keyAt(tick).value_or(SongKey{});
@@ -11236,7 +11238,7 @@ bool SongView::addMarkerFromSelection()
     // Past markerTickLimit a new marker would lengthen the built song; the
     // selection's start is where it goes, never anywhere else.
     if (tick > m_document->markerTickLimit() && !m_document->findMarker(tick, nullptr)) {
-        announce(tr("Markers can't go past the end of the song."));
+        announce(tr("Markers can't go past the end of the song's shortest track."));
         return false;
     }
     return beginMarkerEdit(tick, name);

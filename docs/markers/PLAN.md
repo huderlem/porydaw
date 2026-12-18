@@ -222,7 +222,9 @@ song-end message); an open inline editor closes writing nothing when an edit
 under it (an Undo from the menu, a script) moves, removes or renames its marker,
 or adds one at a new marker's tick; the note menu item is "Add marker from
 selection…"; a double-click on a band first acts as its click (cursor, chord
-audition), as documented in the manual.
+audition), as documented in the manual. Once chunk 0 has grown to the limit, a
+note track added or shortened later to end before it gets its built track end
+at the conductor's end (that track's built bytes differ; the song length does not).
 
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,

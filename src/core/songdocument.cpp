@@ -2552,8 +2552,8 @@ MarkerTextError SongDocument::markerTextError(const QString &text)
 
 namespace {
 
-// SongDocument::markerTickLimit for smf, as if chunk skipChunk (> 0) were
-// gone (Delete Track's rescue asks about the song after the delete).
+// SongDocument::markerTickLimit for smf, as if chunk skipChunk (-1 for
+// none) were gone (Delete Track's rescue asks about the song after the delete).
 // mid2agb (tools/mid2agb/midi.cpp ReadMidiTracks) writes an output track
 // for each chunk and channel with a note-on of nonzero velocity and
 // nonzero length; every other event is read only into one. That track ends
@@ -2583,6 +2583,24 @@ uint64_t markerLimitOf(const SmfFile &smf, int skipChunk)
 uint64_t SongDocument::markerTickLimit() const
 {
     return markerLimitOf(m_smf, -1);
+}
+
+uint64_t SongDocument::markerMoveLimit(uint64_t fromTick) const
+{
+    // Within its chunk's end grows nothing. Past it, up to markerTickLimit:
+    // a chunk that produces an output track and ends before the limit ends
+    // with chunk 0's end, which is at or past the limit, so that track's end
+    // stays (markerLimitOf). Chunk 0's own end is never past the limit.
+    // Every marker at fromTick moves, so the tightest chunk wins.
+    const uint64_t limit = markerTickLimit();
+    uint64_t bound = UINT64_MAX;
+    for (const SmfTrack &track : m_smf.tracks) {
+        if (std::any_of(track.events.begin(), track.events.end(), [&](const SmfEvent &ev) {
+                return ev.tick == fromTick && metaIsSongMarker(ev);
+            }))
+            bound = std::min(bound, std::max(track.endTick, limit));
+    }
+    return bound == UINT64_MAX ? limit : bound;
 }
 
 bool SongDocument::setMarker(uint64_t tick, const QString &text)
@@ -2627,20 +2645,14 @@ bool SongDocument::moveMarker(uint64_t fromTick, uint64_t toTick)
         return false;
     std::vector<EditOp> ops;
     std::vector<EditOp> inserts;
-    const uint64_t limit = markerTickLimit();
+    if (toTick > markerMoveLimit(fromTick))
+        return false;
     for (size_t t = 0; t < m_smf.tracks.size(); t++) {
         const auto &evs = m_smf.tracks[t].events;
         std::vector<size_t> indices;
         for (size_t i = 0; i < evs.size(); i++) {
             if (evs[i].tick != fromTick || !metaIsSongMarker(evs[i]))
                 continue;
-            // Within its chunk's end grows nothing. Past it, up to
-            // markerTickLimit: a chunk that produces an output track and
-            // ends before the limit ends with chunk 0's end, which is at or
-            // past the limit, so that track's end stays (markerLimitOf).
-            // Chunk 0's own end is never past the limit.
-            if (toTick > std::max(m_smf.tracks[t].endTick, limit))
-                return false;
             indices.push_back(i);
             EditOp insert;
             insert.type = EditOp::InsertEvent;

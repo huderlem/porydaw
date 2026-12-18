@@ -479,9 +479,11 @@ class SongDocument : public QObject
     // when none does or chunk 0 does). setMarker refuses to add a marker
     // above it (renaming one already there is fine: it grows nothing);
     // moveMarker refuses ticks above the later of the moved marker's own
-    // chunk end and markerTickLimit.
+    // chunk end and markerTickLimit (markerMoveLimit: the lowest such bound
+    // over the markers at fromTick, markerTickLimit when there are none).
     static constexpr int kMarkerTextMax = 64;
     uint64_t markerTickLimit() const;
+    uint64_t markerMoveLimit(uint64_t fromTick) const;
     static MarkerTextError markerTextError(const QString &text);
     bool setMarker(uint64_t tick, const QString &text);
     bool moveMarker(uint64_t fromTick, uint64_t toTick);

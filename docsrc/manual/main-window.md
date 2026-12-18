@@ -67,9 +67,9 @@ To step from marker to marker with the keyboard, give *Go to Previous Marker* an
 Markers). Previous jumps to the start of the region you're in first, like the
 previous button on a CD player.
 
-Markers can't go past the end of the song, because there they would make the built
-song longer. The end here is where the first of the song's tracks runs out, so a
-track that ends early can hold it back. Dragging a marker stops there, and
+Markers can't go past the end of the song's shortest track, because there they
+would make the built song longer. That's usually the end of the song, but a track
+that ends early holds it back. Dragging a marker stops there, and
 double-clicking past it does nothing.
 
 Every change can be undone. Markers are saved in the song's `.mid` file as
@@ -96,7 +96,8 @@ Keys where the same notes have two spellings, like F# major and Gb major, are
 offered both ways, so the key reads the way you think of it. Keys are saved in the
 `.mid` file as standard MIDI key signatures: other music programs show them too, and
 they never change how the song sounds in-game. Like markers, they move with
-whole-song time inserts and removals, and can't go past the end of the song.
+whole-song time inserts and removals, and can't go past the end of the song's
+shortest track.
 
 ### Chord markers
 

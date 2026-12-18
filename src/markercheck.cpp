@@ -1530,7 +1530,9 @@ void checkStrip(const SongInfo &info, uint64_t bar)
         const size_t count = doc.markers().size();
         doubleClick(strip, QPointF(pastX, midY));
         check(!editorOpen() && doc.markers().size() == count && undo->index() == before &&
-                  !status.isEmpty() && status.last().contains(QStringLiteral("end")),
+                  !status.isEmpty() &&
+                  status.last() ==
+                      QStringLiteral("Markers can't go past the end of the song's shortest track."),
               "a double-click past the song end opened the editor or said nothing");
         view.zoomAroundContentX(4.0, 0.0);
         view.goToStart();
@@ -2803,7 +2805,8 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
         status.clear();
         const int before = undo->index();
         check(!view.editKeyAt(limit + bar) && undo->index() == before && !status.isEmpty() &&
-                  status.last().contains(QStringLiteral("end of the song")),
+                  status.last() ==
+                      QStringLiteral("Keys can't go past the end of the song's shortest track."),
               "chips: a key past the song end was not refused with a message");
     }
 
@@ -3965,6 +3968,8 @@ void checkLimitAndStaleEditor(const SongInfo &info)
         for (const uint8_t key : {uint8_t(57), uint8_t(60), uint8_t(64)})
             note(2, tick, key);
     }
+    // A foreign marker in chunk 2, far past the limit but inside its chunk.
+    insertEvent(smf.tracks[2], textMeta(900, 0x06, QByteArrayLiteral("Far")));
     smf.tracks[0].endTick = 0;
     smf.tracks[1].endTick = 384;
     smf.tracks[2].endTick = 960;
@@ -4023,11 +4028,13 @@ void checkLimitAndStaleEditor(const SongInfo &info)
         status.clear();
         check(view.selectionChordName(&tick) == QStringLiteral("Am") && tick == 600,
               "limit edges: a chord past the limit did not name Am at its own tick");
-        check(!view.addMarkerFromSelection() && !editorOpen() && !status.isEmpty() &&
-                  status.last().contains(QStringLiteral("end of the song")) &&
-                  markerText(doc, 384) == QStringLiteral("End") && undo->index() == before,
-              "limit edges: Add marker from selection past the limit opened an editor, said "
-              "nothing, or touched the marker at the limit");
+        check(
+            !view.addMarkerFromSelection() && !editorOpen() && !status.isEmpty() &&
+                status.last() ==
+                    QStringLiteral("Markers can't go past the end of the song's shortest track.") &&
+                markerText(doc, 384) == QStringLiteral("End") && undo->index() == before,
+            "limit edges: Add marker from selection past the limit opened an editor, said "
+            "nothing, or touched the marker at the limit");
     }
     // Inside it: the prefilled editor at the selection's start.
     selectChord(200);
@@ -4095,6 +4102,38 @@ void checkLimitAndStaleEditor(const SongInfo &info)
         key(editor(), Qt::Key_Return);
     check(markerText(doc, 48) == QStringLiteral("Kept"),
           "limit edges: the editor left open by an unrelated edit did not commit");
+
+    // A drag of the foreign marker clamps to where moveMarker lets it go
+    // (its own chunk's end, 960), not to markerTickLimit (384): a few
+    // pixels left lands next to it, a drag far right lands at 960.
+    check(doc.markerMoveLimit(900) == 960 && doc.markerMoveLimit(384) == 384 &&
+              doc.markerMoveLimit(500) == 384,
+          "limit edges: markerMoveLimit is not the moved marker's own bound");
+    view.zoomAroundContentX(0.25, 0.0); // the whole song on screen
+    view.goToStart();
+    QCoreApplication::processEvents();
+    {
+        const qreal dpr = strip->devicePixelRatioF();
+        const auto xOf = [&](uint64_t tick) { return view.displayX(double(tick), kGutterW, dpr); };
+        const qreal midY = strip->height() / 2.0;
+        const qreal pastX = std::min(qreal(strip->width() - 4), xOf(960) + 60);
+        if (check(xOf(960) + 20 < pastX, "limit edges: the foreign marker is not on screen")) {
+            const qreal nearX = xOf(900) - 20;
+            const uint64_t want = view.snapTick(view.tickAtContentX(nearX - kGutterW));
+            const int before = undo->index();
+            drag(strip, QPointF(xOf(900), midY), QPointF(nearX, midY));
+            check(want > 384 && want < 900 && markerText(doc, want) == QStringLiteral("Far") &&
+                      !doc.findMarker(900, nullptr) && undo->index() == before + 1,
+                  "limit edges: a short drag of a foreign marker past the limit did not land "
+                  "where it was dropped");
+            if (undo->index() == before + 1)
+                undo->undo();
+            drag(strip, QPointF(xOf(900), midY), QPointF(pastX, midY));
+            check(
+                markerText(doc, 960) == QStringLiteral("Far") && doc.smf().tracks[2].endTick == 960,
+                "limit edges: a drag of a foreign marker far right did not clamp to its chunk end");
+        }
+    }
 }
 
 // Through the real mid2agb (final review): for songs whose limit is far
@@ -4107,12 +4146,24 @@ void checkLimitAndStaleEditor(const SongInfo &info)
 // a bar later than the others.
 void checkBuildLimit(const QString &projectRoot, const QString &mid2agbArg)
 {
-    const QString mid2agb =
-        mid2agbArg.isEmpty() ? projectRoot + QStringLiteral("/tools/mid2agb/mid2agb") : mid2agbArg;
-    if (!QFileInfo::exists(mid2agb)) {
-        std::printf("markercheck: SKIP the build-limit check: mid2agb not found at %s\n",
-                    qUtf8Printable(mid2agb));
-        return;
+    // An explicit path that isn't there is broken wiring: fail. Only the
+    // default path may be missing (an unbuilt project), with a SKIP line.
+    QString mid2agb = mid2agbArg;
+    if (!mid2agb.isEmpty()) {
+        if (!check(QFileInfo::exists(mid2agb),
+                   qPrintable(QStringLiteral("build limit: mid2agb not found at %1").arg(mid2agb))))
+            return;
+    } else {
+        mid2agb = projectRoot + QStringLiteral("/tools/mid2agb/mid2agb");
+#ifdef Q_OS_WIN
+        if (!QFileInfo::exists(mid2agb))
+            mid2agb += QStringLiteral(".exe");
+#endif
+        if (!QFileInfo::exists(mid2agb)) {
+            std::printf("markercheck: SKIP the build-limit check: mid2agb not found at %s\n",
+                        qUtf8Printable(mid2agb));
+            return;
+        }
     }
     QTemporaryDir tmp;
     if (!check(tmp.isValid(), "build limit: no temp dir"))
