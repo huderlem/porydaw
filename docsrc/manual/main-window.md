@@ -153,6 +153,22 @@ bass, 3rd and 7th longest. It also works during playback, but
 never while recording. Turn it off with `Edit -> Settings -> Audio -> Play chord
 markers on click`.
 
+### Chord guide
+
+While the edit cursor (or, during playback, the playhead) is in a chord marker's
+region, the piano keys at the left of the roll mark that chord's notes in every
+octave: a dot on each chord note, with the root circled. A slash chord's bass
+note is marked like the other chord notes. When the song has a key, the other
+notes of its scale get a smaller, fainter dot, so you can see at a glance which
+notes fit. In minor keys that's the natural minor scale.
+
+In an ordinary marker's region, or under `N.C.`, only the scale is marked (and
+nothing at all if the song has no key). The marks are hidden for a drum kit, a
+noise instrument or a fixed-pitch sample (`voice_directsound_no_resample`), where
+the keys don't change the pitch, and at the smallest zoom levels
+only the chord notes are marked. Hiding the Markers row doesn't hide the guide;
+turn it off with `View -> Chord Guide`.
+
 ## The transport bar
 
 <!-- TODO: Play/pause/stop, Record (only shown while a MIDI keyboard is

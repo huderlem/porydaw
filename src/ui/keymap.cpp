@@ -81,6 +81,9 @@ const Def kDefs[] = {
      QT_TR_NOOP("Color Notes by Velocity"), QKeySequence::UnknownKey, ""},
     {"view.note_names", Context::Global, QT_TR_NOOP("View"), QT_TR_NOOP("Show Note Names"),
      QKeySequence::UnknownKey, ""},
+    // docs/markers/PLAN.md M12: the keyboard column's chord and scale guide.
+    {"view.chord_guide", Context::Global, QT_TR_NOOP("View"), QT_TR_NOOP("Chord Guide"),
+     QKeySequence::UnknownKey, ""},
     {"view.companion", Context::Global, QT_TR_NOOP("View"), QT_TR_NOOP("Show Beat Companion"),
      QKeySequence::UnknownKey, ""},
     // docs/virtual-keyboard/PLAN.md D1: Reaper's chord for its virtual

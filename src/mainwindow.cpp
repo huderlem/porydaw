@@ -230,6 +230,8 @@ const QString kCpuBudgetLegacyPercentKey = QStringLiteral("engine/cpuBudgetPerce
 const QString kCpuProfileKey = QStringLiteral("cpuProfileStrip");
 // View → Markers (docs/markers/PLAN.md M4): app-wide, shown by default.
 const QString kMarkersKey = QStringLiteral("markerStrip");
+// The keyboard column's chord and scale guide (docs/markers/PLAN.md M12).
+const QString kChordGuideKey = QStringLiteral("chordGuide");
 // Edits recompute the profile once they have paused this long.
 constexpr int kCpuProfileDebounceMs = 500;
 // Punch recording on/off (docs/punch/PLAN.md P1), app-wide like the
@@ -1553,6 +1555,20 @@ void MainWindow::buildUi()
             session->view->setMarkersVisible(on);
     });
 
+    // The keyboard column's chord and scale guide (docs/markers/PLAN.md
+    // M12, M19): app-wide, persisted, on by default. It follows the
+    // markers, so hiding the strip leaves it alone.
+    m_chordGuideAction = viewMenu->addAction(tr("C&hord Guide"));
+    m_chordGuideAction->setCheckable(true);
+    m_chordGuideAction->setObjectName(QStringLiteral("viewChordGuideAction"));
+    keys.attach(QStringLiteral("view.chord_guide"), m_chordGuideAction);
+    m_chordGuideAction->setChecked(QSettings().value(kChordGuideKey, true).toBool());
+    connect(m_chordGuideAction, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(kChordGuideKey, on);
+        for (const auto &session : m_sessions)
+            session->view->setChordGuideEnabled(on);
+    });
+
     // The CPU profile strip under the ruler (docs/cpu-meter/PLAN.md D3):
     // app-wide, persisted, hidden by default. Hidden, no profile is made.
     m_cpuProfiler = new CpuProfiler(this);
@@ -1828,6 +1844,7 @@ SongSession *MainWindow::createSession()
     s->view->setVelocityLaneVisible(m_velocityLaneAction->isChecked());
     s->view->setAutomationLanesVisible(m_automationLanesAction->isChecked());
     s->view->setMarkersVisible(m_markersAction->isChecked());
+    s->view->setChordGuideEnabled(m_chordGuideAction->isChecked());
     connect(s->view, &SongView::markersVisibilityRequested, m_markersAction, &QAction::setChecked);
     s->view->setCpuProfileVisible(m_cpuProfileAction->isChecked());
     s->view->setCpuBudgetCycles(m_cpuBudgetCycles);

@@ -151,8 +151,29 @@
 // the view; a song swap, a document reset and the view's destruction stop an
 // arpeggio mid-way.
 //
+// Chord guide (step 5, M12, M19), in a standalone SongView, read back
+// from the keyboard column's pixels over two octaves: a chord marker marks
+// its tones on every octave with the root ringed (the widest mark, a pill
+// in short rows), with no key nothing else; under a key the scale's other
+// tones get the small faint mark; a plain label shows the scale alone, a
+// numeral (IV in A minor = D major, F# on a black key) and E (G#) their
+// resolved tones, a slash bass is a chord tone, N.C. leaves the scale;
+// without the key a numeral and a plain label mark nothing; the toggle
+// hides everything (announced once) and brings it back; a hidden strip
+// leaves the guide; a drum-kit, noise or fixed-pitch (no_resample) voice
+// hides it, a square, an _alt square and a reversed sample keep it; playhead frames inside one region repaint nothing, crossing
+// into the next chord repaints once; rows 4-10 px tall keep each mark in
+// its row, chord tones only below 8 px; the mark geometry, at display scales
+// 1-3 and rows 4-32 px, shows scale marks from 8 logical px, keeps every
+// mark 2 device px or more and inside its row, the root widest. Strip probes
+// read device pixels, so the run passes at any QT_SCALE_FACTOR; the strip's
+// bottom separator is a whole hairline under the current band's stripe.
+//
 // Window: View → Markers is on by default, hides and shows the strip,
-// persists, and the strip's own Hide unchecks it. Song Settings' Key row
+// persists, and the strip's own Hide unchecks it. View → Chord Guide is on
+// by default, unbound, reaches the view and persists; with the strip
+// hidden a pitched track marks the chord, the song's drum-kit tracks
+// none. Song Settings' Key row
 // shows and sets the tick-0 key (one undo step with the flags; None removes
 // it; nothing changed pushes nothing; disabled on a locked song).
 
@@ -1273,10 +1294,12 @@ void checkStrip(const SongInfo &info, uint64_t bar)
         const QImage image = strip->grab().toImage();
         const QColor fill = themes::color(themes::Role::song_view_marker_band);
         const QColor chrome = themes::color(themes::Role::song_view_timeline_chrome_background);
-        const QPoint probe(int(verse->x1) - 4, int(midY));
+        // Probes in device pixels.
+        const QPoint probe(int((verse->x1 - 4) * dpr), int(midY * dpr));
         check(QColor(image.pixel(probe)) == fill && fill != chrome,
               "a region does not paint in the marker band colour");
-        const QPoint edgeProbe(int(verse->x0), int(midY));
+        // x0 is device-pixel rounded: its column is the edge's first.
+        const QPoint edgeProbe(int(std::round(verse->x0 * dpr)), int(midY * dpr));
         check(QColor(image.pixel(edgeProbe)) == themes::color(themes::Role::song_view_marker_edge),
               "a region's left edge does not paint in the edge colour");
     }
@@ -2096,12 +2119,23 @@ void checkNavigation(const SongInfo &info, uint64_t bar)
                 check(view.editCursorTick() == probeTick && currentTick() == int64_t(probeTick),
                       "playing, a band click did not make its marker current");
                 // The stripe's top row: the click focused the marker, whose
-                // ring runs along the band's foot.
+                // ring runs along the band's foot. Hairlines are whole
+                // device pixels: the separator, then the stripe's two.
                 const QImage image = strip->grab().toImage();
-                const int y = int(std::floor((strip->height() - 3 * layout::singlePixel()) * dpr));
+                const int hair = std::max(1, qRound(dpr));
+                const int y = int(std::floor(strip->height() * dpr)) - 3 * hair;
                 check(QColor(image.pixel(int(((probe->x0 + probe->x1) / 2) * dpr), y)) ==
                           themes::color(themes::Role::song_view_marker_current),
                       "playing, the clicked band does not carry the stripe");
+                // The separator's whole hairline under it, at any scale.
+                bool separated = true;
+                const int bottom = int(std::floor(strip->height() * dpr));
+                for (int row = bottom - hair; row < bottom; row++)
+                    separated =
+                        separated &&
+                        QColor(image.pixel(int(((probe->x0 + probe->x1) / 2) * dpr), row)) ==
+                            themes::color(themes::Role::song_view_separator);
+                check(separated, "the strip's bottom separator is not a whole hairline");
             }
             seekOnMove = false;
             QObject::disconnect(seek);
@@ -2406,7 +2440,8 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
                       !intro->labelRect.intersects(chip->rect) && chip->rect.left() > intro->x0,
                   "chips: a band label starting at a chip's tick overlaps the chip");
             const QImage image = strip->grab().toImage();
-            const QPoint probe(int(chip->rect.left()) + 2, int(chip->rect.center().y()));
+            const QPoint probe(int((chip->rect.left() + 2) * dpr),
+                               int(chip->rect.center().y() * dpr));
             check(QColor(image.pixel(probe)) == themes::color(themes::Role::song_view_key_chip),
                   "chips: a chip does not paint in the key chip colour");
         }
@@ -3128,12 +3163,383 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
               "chords: zooming out did not drop the suffix, then elide, then drop the label");
     }
 }
+
+// ------------------------------------------------------------ chord guide
+
+// docs/markers/PLAN.md step 5 (M12, M19) in a standalone SongView: the
+// keyboard column's chord and scale marks, read back from the roll's
+// pixels.
+void checkChordGuide(const SongInfo &info, uint64_t bar)
+{
+    using songview::ChordGuide;
+    using songview::ChordGuideMark;
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "guide: the song did not load"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 1100);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    int guideChanges = 0;
+    QObject::connect(&view, &SongView::chordGuideChanged, &view, [&] { guideChanges++; });
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    auto *roll = view.findChild<songview::TimelineSurface *>(QStringLiteral("pianoRoll"));
+    if (!check(roll != nullptr, "guide: the piano roll is missing"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    check(view.chordGuideEnabled(), "guide: the chord guide is not on by default");
+
+    // Regions: Am, IV, Am/G, then Verse A (plain), E, N.C.
+    const uint64_t am = bar;
+    const uint64_t four = bar + bar / 2;
+    const uint64_t slash = bar + 3 * bar / 4;
+    const uint64_t verse = 2 * bar;
+    const uint64_t e = 2 * bar + bar / 2;
+    const uint64_t nc = 3 * bar + bar / 2;
+    const int base = undo->index();
+    check(doc.setMarker(am, QStringLiteral("Am")) && doc.setMarker(four, QStringLiteral("IV")) &&
+              doc.setMarker(slash, QStringLiteral("Am/G")) &&
+              doc.setMarker(e, QStringLiteral("E")) && doc.setMarker(nc, QStringLiteral("N.C.")),
+          "guide: the chord markers were not added");
+
+    // Rows 14 px tall, A5 (81) at the top: two octaves of A, C and E show.
+    const auto zoom = [&](double keyHeight, int topKey) {
+        SongView::ViewState state = view.viewState();
+        state.valid = true;
+        state.keyHeight = keyHeight;
+        state.scrollY = (127 - topKey) * keyHeight;
+        state.editCursorTick = view.editCursorTick();
+        view.applyViewState(state);
+        QCoreApplication::processEvents();
+    };
+    zoom(14.0, 81);
+    const qreal dpr = roll->devicePixelRatioF();
+    const auto rowOf = [&](int key) {
+        const auto edge = [&](int row) {
+            return std::round((row * view.keyHeight() - view.scrollY()) * dpr) / dpr;
+        };
+        const qreal top = edge(127 - key);
+        return QRectF(0, top, songview::kKeyboardW, edge(128 - key) - top);
+    };
+    const bool tall = roll->height() >= rowOf(45).bottom();
+    check(tall, "guide: the roll is too short for two octaves");
+    const auto isBlack = [](int key) {
+        const int pc = key % 12;
+        return pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10;
+    };
+    const auto fillOf = [&](int key) {
+        return themes::color(isBlack(key) ? themes::Role::song_view_piano_keyboard_black_key
+                                          : themes::Role::song_view_piano_keyboard_natural_key);
+    };
+    const auto inkOf = [&](int key, ChordGuideMark mark) {
+        const bool scale = mark == ChordGuideMark::Scale;
+        if (isBlack(key))
+            return themes::color(scale ? themes::Role::song_view_chord_guide_scale_on_black_key
+                                       : themes::Role::song_view_chord_guide_tone_on_black_key);
+        return themes::color(scale ? themes::Role::song_view_chord_guide_scale
+                                   : themes::Role::song_view_chord_guide_tone);
+    };
+    const auto pixel = [&](const QImage &image, QPointF p) {
+        return QColor(image.pixel(int(std::floor(p.x() * dpr)), int(std::floor(p.y() * dpr))));
+    };
+    // Pixels in the key's row, left of the octave labels, that are not the
+    // key's own fill. A white key's edge pixels are left out: the B/C and
+    // E/F separators run there, and every mark keeps a pixel clear of them.
+    // A black key's whole row counts (what spills out of a neighbour).
+    const auto inked = [&](const QImage &image, int key) {
+        const QRectF row = rowOf(key);
+        const QColor fill = fillOf(key);
+        const int edge = isBlack(key) ? 0 : 1;
+        int n = 0;
+        const int y0 = int(std::round(row.top() * dpr)) + edge;
+        const int y1 = int(std::round(row.bottom() * dpr)) - edge;
+        for (int y = y0; y < y1; y++) {
+            for (int x = int(2 * dpr); x < int(20 * dpr); x++)
+                n += QColor(image.pixel(x, y)) != fill;
+        }
+        return n;
+    };
+    // What a key's row shows: the mark whose dot centre carries its ink,
+    // with the root told apart by its extra ink (ring or pill); None when
+    // the row is clean.
+    const auto markOn = [&](const QImage &image, int key) {
+        if (inked(image, key) == 0)
+            return ChordGuideMark::None;
+        const QRectF row = rowOf(key);
+        for (const ChordGuideMark mark :
+             {ChordGuideMark::Root, ChordGuideMark::Tone, ChordGuideMark::Scale}) {
+            const songview::ChordGuideShape shape = songview::chordGuideShape(mark, row, dpr);
+            if (shape.dot.isEmpty() || pixel(image, shape.dot.center()) != inkOf(key, mark))
+                continue;
+            if (mark == ChordGuideMark::Root) {
+                // The ring's (or pill's) left end carries ink a plain dot's
+                // doesn't.
+                // (The ring's pen is centred on its rect's edge.)
+                const QPointF end(shape.ring.isEmpty() ? shape.dot.left() + 0.5 / dpr
+                                                       : shape.ring.left(),
+                                  shape.dot.center().y());
+                if (pixel(image, end) == fillOf(key))
+                    continue;
+                const songview::ChordGuideShape tone =
+                    songview::chordGuideShape(ChordGuideMark::Tone, row, dpr);
+                if (end.x() >= tone.dot.left())
+                    continue;
+            }
+            if (mark == ChordGuideMark::Tone) {
+                // A plain dot: nothing left of it.
+                const QPointF left(shape.dot.left() - 1.5 / dpr, shape.dot.center().y());
+                if (pixel(image, left) != fillOf(key))
+                    continue;
+            }
+            return mark;
+        }
+        return ChordGuideMark(-1); // ink that is no mark
+    };
+    // Every key from 45 (A2) to 81 (A5) shows what the guide says, and the
+    // guide what was expected.
+    const auto rowsShow = [&](const ChordGuide &expect, const char *what) {
+        (void)roll->grab();
+        const QImage image = roll->grab().toImage();
+        bool ok = view.chordGuide() == expect;
+        for (int key = 45; key <= 81 && tall; key++) {
+            const ChordGuideMark want = songview::chordGuideMark(expect, key);
+            const ChordGuideMark got = markOn(image, key);
+            if (got != want) {
+                std::fprintf(stderr, "  key %d: mark %d, expected %d\n", key, int(got), int(want));
+                ok = false;
+            }
+        }
+        return check(ok, what);
+    };
+    const auto mask = [](std::initializer_list<int> pcs) {
+        uint16_t m = 0;
+        for (const int pc : pcs)
+            m |= uint16_t(1u << pc);
+        return m;
+    };
+    const uint16_t aMinor = mask({9, 11, 0, 2, 4, 5, 7});
+    ChordGuide amGuide;
+    amGuide.chordTones = mask({9, 0, 4});
+    amGuide.root = 9;
+    ChordGuide none;
+
+    // No key: Am marks its tones (A ringed), nothing else.
+    view.commitEditCursor(am + 10);
+    rowsShow(amGuide, "guide: Am without a key does not mark A, C, E with A as the root");
+    // Under A minor the scale's other tones get the faint mark.
+    check(doc.setKey(0, SongKey{0, true}), "guide: the A minor key was not set");
+    ChordGuide amInKey = amGuide;
+    amInKey.scaleTones = aMinor;
+    amInKey.tonic = 9;
+    rowsShow(amInKey, "guide: Am in A minor does not mark its tones and the scale's others");
+    {
+        // The root is the widest mark; a scale mark the smallest.
+        const QImage image = roll->grab().toImage();
+        check(inked(image, 69) > inked(image, 72) && inked(image, 72) > inked(image, 71) &&
+                  inked(image, 57) == inked(image, 69) && inked(image, 60) == inked(image, 72),
+              "guide: the root's mark is not the biggest, or a scale mark not the smallest, or "
+              "the octaves differ");
+    }
+    // A plain label: the scale stays, the chord goes.
+    ChordGuide scaleOnly;
+    scaleOnly.scaleTones = aMinor;
+    scaleOnly.tonic = 9;
+    view.commitEditCursor(verse + 10);
+    rowsShow(scaleOnly, "guide: a plain label's region does not show the scale alone");
+    // The numeral IV in A minor: D major (F# on a black key).
+    ChordGuide dMajor = scaleOnly;
+    dMajor.chordTones = mask({2, 6, 9});
+    dMajor.root = 2;
+    view.commitEditCursor(four);
+    rowsShow(dMajor, "guide: IV in A minor does not mark D major");
+    // E (the major V): G# on a black key.
+    ChordGuide eMajor = scaleOnly;
+    eMajor.chordTones = mask({4, 8, 11});
+    eMajor.root = 4;
+    view.commitEditCursor(e + 5);
+    rowsShow(eMajor, "guide: E in A minor does not mark E, G#, B");
+    // A slash bass is a chord tone.
+    ChordGuide amOverG = amInKey;
+    amOverG.chordTones = mask({9, 0, 4, 7});
+    amOverG.bass = 7;
+    view.commitEditCursor(slash + 1);
+    rowsShow(amOverG, "guide: Am/G does not mark its bass G as a chord tone");
+    // N.C.: the scale alone.
+    view.commitEditCursor(nc);
+    rowsShow(scaleOnly, "guide: N.C. does not clear the chord marks");
+
+    // Without the key: IV is a plain label (nothing at all), Am its tones.
+    undo->undo();
+    view.commitEditCursor(four + 1);
+    rowsShow(none, "guide: IV without a key, or a keyless song, still marks something");
+    view.commitEditCursor(verse + 1);
+    rowsShow(none, "guide: a plain label without a key marks something");
+    undo->redo();
+    rowsShow(scaleOnly, "guide: redoing the key did not bring the scale back");
+
+    // The toggle hides everything; back on, it returns.
+    view.commitEditCursor(am);
+    rowsShow(amInKey, "guide: Am at its own tick is not marked");
+    guideChanges = 0;
+    view.setChordGuideEnabled(false);
+    check(!view.chordGuideEnabled() && guideChanges == 1,
+          "guide: turning it off did not announce once");
+    rowsShow(none, "guide: turned off, the keyboard still shows marks");
+    view.setChordGuideEnabled(true);
+    rowsShow(amInKey, "guide: turned back on, the marks did not return");
+    // A hidden marker strip leaves it alone.
+    view.setMarkersVisible(false);
+    rowsShow(amInKey, "guide: hiding the marker strip hid the guide");
+    view.setMarkersVisible(true);
+
+    // A drum kit (or noise voice) on the selected track: no guide; a square
+    // voice keeps it.
+    {
+        auto vg = std::make_unique<LoadedVoiceGroup>();
+        const auto allVoices = [&](uint8_t type) {
+            for (ToneData &voice : vg->voices)
+                voice.type = type;
+            view.setVoicegroup(vg.get());
+        };
+        allVoices(VOICE_KEYSPLIT_ALL);
+        rowsShow(none, "guide: a drum kit voice still shows the guide");
+        allVoices(VOICE_SQUARE_1);
+        rowsShow(amInKey, "guide: a square voice hides the guide");
+        allVoices(VOICE_NOISE);
+        rowsShow(none, "guide: a noise voice still shows the guide");
+        // A fixed-pitch sample plays at its own rate whatever the key; a
+        // reversed sample and an _alt square still follow it.
+        allVoices(VOICE_DIRECTSOUND_NO_RESAMPLE);
+        rowsShow(none, "guide: a fixed-pitch (no_resample) voice still shows the guide");
+        allVoices(VOICE_DIRECTSOUND_ALT);
+        rowsShow(amInKey, "guide: a reversed sample voice hides the guide");
+        allVoices(VOICE_SQUARE_1_ALT);
+        rowsShow(amInKey, "guide: an _alt square voice hides the guide");
+        view.setVoicegroup(nullptr);
+        rowsShow(amInKey, "guide: dropping the drum kit did not bring the guide back");
+    }
+
+    // Playhead frames inside one region repaint nothing; crossing into the
+    // next chord repaints the keyboard and announces once.
+    {
+        view.commitEditCursor(0);
+        view.setPlayheadSample(timeline->sampleForTick(am + 5), true);
+        check(view.chordGuide() == amInKey, "guide: playing, the guide ignores the playhead");
+        (void)roll->grab();
+        const quint64 painted = roll->diagnostics().contentPaintCount;
+        guideChanges = 0;
+        for (uint64_t t = am + 10; t < four; t += bar / 32)
+            view.setPlayheadSample(timeline->sampleForTick(t), true);
+        (void)roll->grab();
+        check(roll->diagnostics().contentPaintCount == painted && guideChanges == 0,
+              "guide: playhead frames inside one region repainted the roll or changed the guide");
+        view.setPlayheadSample(timeline->sampleForTick(four + 1), true);
+        (void)roll->grab();
+        check(view.chordGuide() == dMajor && guideChanges == 1 &&
+                  roll->diagnostics().contentPaintCount > painted,
+              "guide: crossing into IV did not change the guide and repaint once");
+        view.setPlayheadSample(timeline->sampleForTick(four + 1), false);
+    }
+
+    // The mark geometry at any display scale (the run above uses the
+    // harness's own): scale marks from an 8 px row, chord marks always,
+    // every mark at least 2 device pixels and inside its snapped row, the
+    // root the widest, a scale dot smaller than a chord dot.
+    {
+        bool ok = true;
+        for (const qreal scale : {1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0}) {
+            for (int tenth = 40; tenth <= 320; tenth += 5) {
+                const qreal h = tenth / 10.0;
+                for (const qreal at : {0.0, 3.3, 17.7}) {
+                    const qreal top = std::round(at * scale) / scale;
+                    const qreal bottom = std::round((at + h) * scale) / scale;
+                    const QRectF row(0, top, songview::kKeyboardW, bottom - top);
+                    const auto shapeOf = [&](ChordGuideMark mark) {
+                        return songview::chordGuideShape(mark, row, scale);
+                    };
+                    const songview::ChordGuideShape tone = shapeOf(ChordGuideMark::Tone);
+                    const songview::ChordGuideShape root = shapeOf(ChordGuideMark::Root);
+                    const songview::ChordGuideShape sc = shapeOf(ChordGuideMark::Scale);
+                    const auto inside = [&](const songview::ChordGuideShape &shape) {
+                        const qreal grow = shape.ring.isEmpty() ? 0.0 : shape.ringWidth / 2;
+                        const QRectF outer = shape.ring.isEmpty()
+                                                 ? shape.dot
+                                                 : shape.ring.adjusted(-grow, -grow, grow, grow);
+                        return outer.top() >= row.top() - 1e-9 &&
+                               outer.bottom() <= row.bottom() + 1e-9 &&
+                               shape.dot.width() * scale >= 2 - 1e-9 &&
+                               shape.dot.height() * scale >= 2 - 1e-9;
+                    };
+                    const qreal rootWidth =
+                        root.ring.isEmpty() ? root.dot.width() : root.ring.width() + root.ringWidth;
+                    const bool good =
+                        !tone.dot.isEmpty() && !root.dot.isEmpty() &&
+                        sc.dot.isEmpty() == (row.height() < songview::kChordGuideMinScaleRowH) &&
+                        inside(tone) && inside(root) && (sc.dot.isEmpty() || inside(sc)) &&
+                        rootWidth > tone.dot.width() &&
+                        (sc.dot.isEmpty() || sc.dot.width() < tone.dot.width());
+                    if (!good && ok)
+                        std::fprintf(stderr, "  scale %.2f row %.2f at %.1f\n", scale, row.height(),
+                                     at);
+                    ok = ok && good;
+                }
+            }
+        }
+        check(ok, "guide: the mark geometry breaks at some display scale or row height");
+    }
+
+    // Short rows: a chord dot (the root a pill) in its own row, no scale
+    // marks, nothing in the rows between; nothing crashes at any height.
+    view.commitEditCursor(am);
+    for (const double h : {4.0, 5.0, 6.0, 8.0, 10.0}) {
+        zoom(h, 81);
+        (void)roll->grab();
+        const QImage image = roll->grab().toImage();
+        const int pills = inked(image, 69);
+        const bool ok = pills > 0 && inked(image, 72) > 0 && inked(image, 70) == 0 &&
+                        inked(image, 68) == 0 && inked(image, 61) == 0 &&
+                        (h >= 8.0 || inked(image, 71) == 0) && inked(image, 72) < pills;
+        if (!ok)
+            std::fprintf(stderr, "  rows %.0f px: A %d C %d A# %d G# %d B %d\n", h, pills,
+                         inked(image, 72), inked(image, 70), inked(image, 68), inked(image, 71));
+        check(ok, "guide: short rows smear the marks, lose them, or keep scale marks");
+    }
+    zoom(14.0, 81);
+
+    // PORYDAW_GUIDE_SHOT=<png>: the roll with the guide showing, to look at.
+    const QString shot = qEnvironmentVariable("PORYDAW_GUIDE_SHOT");
+    if (!shot.isEmpty())
+        view.grab().save(shot);
+
+    while (undo->index() > base)
+        undo->undo();
+    check(view.chordGuide() == none, "guide: undoing every marker and the key left marks");
+}
 } // namespace
 
 bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
 {
     check(!QSettings().contains(QStringLiteral("markerStrip")),
           "the fresh settings store already holds markerStrip");
+    check(!QSettings().contains(QStringLiteral("chordGuide")),
+          "the fresh settings store already holds chordGuide");
+    check(m_chordGuideAction && m_chordGuideAction->isCheckable() &&
+              m_chordGuideAction->isChecked(),
+          "View → Chord Guide is missing or not on by default");
+    check(keymap::Registry::instance().command(QStringLiteral("view.chord_guide")).id ==
+                  QStringLiteral("view.chord_guide") &&
+              keymap::Registry::instance().bindings(QStringLiteral("view.chord_guide")).isEmpty(),
+          "view.chord_guide is not a command, or is bound by default");
     check(m_markersAction && m_markersAction->isCheckable() && m_markersAction->isChecked(),
           "View → Markers is missing or not on by default");
     const QList<QKeySequence> bound =
@@ -3168,6 +3574,59 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
     QCoreApplication::processEvents();
     check(!m_markersAction->isChecked() && !view.markersVisible(),
           "the strip's own Hide did not uncheck View → Markers");
+
+    // View → Chord Guide (docs/markers/PLAN.md M12) reaches the view and
+    // persists; with the strip hidden (as here) the guide still shows. A
+    // drum kit track's guide is empty, a pitched track's marks the chord.
+    {
+        SongDocument &doc = m_active->doc;
+        const uint64_t bar = uint64_t(doc.smf().division) * 4;
+        check(view.chordGuideEnabled(), "the window's view did not get the chord guide on");
+        m_chordGuideAction->trigger();
+        QCoreApplication::processEvents();
+        check(!view.chordGuideEnabled() &&
+                  !QSettings().value(QStringLiteral("chordGuide"), true).toBool(),
+              "View → Chord Guide did not turn the guide off, or did not persist");
+        m_chordGuideAction->trigger();
+        QCoreApplication::processEvents();
+        check(view.chordGuideEnabled() &&
+                  QSettings().value(QStringLiteral("chordGuide"), false).toBool(),
+              "View → Chord Guide did not turn the guide back on, or did not persist");
+        check(doc.setMarker(bar, QStringLiteral("Am")), "guide: the window's Am was not added");
+        view.commitEditCursor(bar);
+        const int selected = view.selectedTrack();
+        int drums = 0, pitched = 0;
+        bool ok = !view.markersVisible();
+        for (int t = 0; t < 16; t++) {
+            if (!m_active->timeline->tracks[t].used)
+                continue;
+            view.selectTrack(t);
+            const SongView::VoiceContext ctx = view.voiceContext(bar);
+            if (!ctx.voice)
+                continue;
+            const bool drum = ctx.voice->type & VOICE_KEYSPLIT_ALL;
+            const bool single = !(ctx.voice->type & (VOICE_KEYSPLIT | VOICE_KEYSPLIT_ALL));
+            const int cgb = ctx.voice->type & VOICE_TYPE_CGB_MASK;
+            const bool noise =
+                single && (cgb == VOICE_NOISE || (cgb == 0 && (ctx.voice->type & VOICE_TYPE_FIX)));
+            const songview::ChordGuide guide = view.chordGuide();
+            if (drum || noise) {
+                drums += drum;
+                ok = ok && guide.empty();
+            } else {
+                pitched++;
+                ok = ok && guide.chordTones == ((1u << 9) | (1u << 0) | (1u << 4)) &&
+                     guide.root == 9;
+            }
+        }
+        std::printf("markercheck: chord guide over %d drum-kit and %d pitched tracks\n", drums,
+                    pitched);
+        check(ok && drums > 0 && pitched > 0,
+              "guide: a drum kit showed the guide, a pitched track did not, or the strip's "
+              "visibility mattered");
+        view.selectTrack(selected);
+        doc.undoStack()->undo();
+    }
     m_markersAction->trigger();
     QCoreApplication::processEvents();
 
@@ -3505,6 +3964,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     checkNavigation(*info, bar);
     checkKeyStrip(*info, bar);
     checkChordStrip(*info, bar);
+    checkChordGuide(*info, bar);
     {
         MainWindow window;
         window.show();

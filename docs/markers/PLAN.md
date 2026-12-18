@@ -138,6 +138,27 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
    keyboard).
 5. **Chord and scale guide.** Key-column marks for the current chord
    region and the key's scale tones, View toggle (M12, M19).
+   As built: marks sit near the column's left edge (the octave labels and the
+   hover chip are right-aligned); a chord tone is a dot, the root a dot in a
+   ring (a pill as wide as the ring in rows too short for one), a scale tone a
+   smaller dot in a fainter ink; a slash bass is a chord tone; no tonic
+   distinction (it would compete with the root ring). Scale marks need an 8 px
+   row, chord marks a 3 px one. Each mark has a white-key and a black-key ink
+   (four theme roles); a key lit as sounding takes the keyboard's own black or
+   white. The key column has no drum-name mode, so "meaningless" is decided by
+   the selected track's voice at the current position: a drum kit
+   (`voice_keysplit_all`), a noise voice or a fixed-pitch sample
+   (`voice_directsound_no_resample`) hides the guide. Mark visibility
+   thresholds are in logical pixels (the same rows at every display scale).
+   Review fix outside step 5: the marker strip's hairlines (band edges, the
+   focus ring, the current-band stripe, key chip borders, the bottom
+   separator) were one logical pixel, so at 125 %/150 % some edges painted
+   one device pixel wide and others two, and the separator vanished under the
+   bands; they are now whole device pixels with the separator in its own
+   bottom row. The step 1-3 strip probes now read device pixels, and
+   `--markercheck` passes at QT_SCALE_FACTOR 1, 1.25, 1.5, 1.75 and 2. The command is
+   `view.chord_guide` (unbound), beside the other View toggles; View → Markers
+   has none. `SongView::chordGuide()` exposes what the column marks.
 6. **Name from selection + scripting.** M13 detection (reusing the §3
    tables in reverse, key-aware spelling), M14 API (markers, keys, chord
    parsing) with scriptcheck coverage and plugin docs.

@@ -10,6 +10,7 @@
 #include <QWidget>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -154,6 +155,91 @@ struct KeyChip {
     QString label; // the text as drawn, elided; empty = a bare chip
     QRectF rect;   // the chip; empty when off-screen or covered
 };
+// The chord and scale guide on the keyboard column (docs/markers/PLAN.md
+// M12, M19), as SongView::chordGuide hands it to the column: pitch-class
+// bit masks (bit 0 C .. bit 11 B). Empty when nothing is marked: no chord
+// and no key, the View toggle off, or a voice whose keys are not pitches
+// (a drum kit, a noise voice or a fixed-pitch sample on the selected
+// track).
+struct ChordGuide {
+    uint16_t chordTones = 0; // the current chord's pitch classes, slash bass included
+    int root = -1;           // the chord's root, -1 without chord tones
+    int bass = -1;           // its slash bass, -1 for none
+    uint16_t scaleTones = 0; // the key in force's scale (natural minor in minor keys)
+    int tonic = -1;          // that key's tonic, -1 without a key
+    bool empty() const { return chordTones == 0 && scaleTones == 0; }
+    bool operator==(const ChordGuide &o) const
+    {
+        return chordTones == o.chordTones && root == o.root && bass == o.bass &&
+               scaleTones == o.scaleTones && tonic == o.tonic;
+    }
+    bool operator!=(const ChordGuide &o) const { return !(*this == o); }
+};
+// What the guide paints on one key row: nothing, a scale tone (a small dot
+// in the faint ink), a chord tone (a dot) or the chord's root (the dot in
+// a ring, or a wide pill where the row is too short for a ring).
+enum class ChordGuideMark { None, Scale, Tone, Root };
+inline ChordGuideMark chordGuideMark(const ChordGuide &guide, int key)
+{
+    const int pc = ((key % 12) + 12) % 12;
+    if (pc == guide.root && (guide.chordTones >> pc) & 1)
+        return ChordGuideMark::Root;
+    if ((guide.chordTones >> pc) & 1)
+        return ChordGuideMark::Tone;
+    if ((guide.scaleTones >> pc) & 1)
+        return ChordGuideMark::Scale;
+    return ChordGuideMark::None;
+}
+// Where a mark sits in a key row (roll widget coordinates; row is the
+// keyboard column's key rect): near the column's left edge, clear of the
+// right-aligned octave labels and the hover chip. dot is the filled mark
+// (a pill for a root in a short row); ring the root's ring, empty for no
+// ring; both empty when the mark is hidden at this row height (scale marks
+// under kChordGuideMinScaleRowH, every mark under kChordGuideMinRowH, both
+// in logical pixels so every display scale agrees). Snapped to
+// device pixels so the dot's centre is solid ink. Exposed for the checks.
+constexpr qreal kChordGuideCenterX = 9.0;
+constexpr qreal kChordGuideMinRowH = 3.0;
+constexpr qreal kChordGuideMinScaleRowH = 8.0; // logical px, at any display scale
+struct ChordGuideShape {
+    QRectF dot;
+    QRectF ring;
+    qreal ringWidth = 1.0; // the ring's pen width (logical)
+};
+inline ChordGuideShape chordGuideShape(ChordGuideMark mark, const QRectF &row, qreal dpr)
+{
+    ChordGuideShape shape;
+    if (mark == ChordGuideMark::None || row.height() < kChordGuideMinRowH ||
+        (mark == ChordGuideMark::Scale && row.height() < kChordGuideMinScaleRowH))
+        return shape;
+    const qreal rowPx = row.height() * dpr;
+    const int stroke = std::max(1, qRound(dpr)); // device pixels
+    // The chord dot: about half the row, 2-7 px.
+    int dot = std::clamp(int(rowPx * 0.55), 2, std::max(2, qRound(7 * dpr)));
+    int width = dot;
+    bool ring = false;
+    if (mark == ChordGuideMark::Scale) {
+        dot = width = std::max(2, dot / 2); // never under 2 device pixels
+    } else if (mark == ChordGuideMark::Root) {
+        // A ring 2 px out from the dot when it fits the row, else the dot
+        // widened by as much: either way the root is the widest mark.
+        ring = rowPx >= dot + 4 * stroke + 2;
+        if (!ring)
+            width = dot + 4 * stroke;
+    }
+    const qreal cx = std::round(kChordGuideCenterX * dpr);
+    const qreal cy = (row.top() + row.height() / 2.0) * dpr;
+    const qreal left = std::round(cx - width / 2.0);
+    const qreal top = std::round(cy - dot / 2.0);
+    shape.dot = QRectF(left / dpr, top / dpr, width / dpr, dot / dpr);
+    if (ring) {
+        // The pen is centred on the rect: its outer edge 2 strokes out.
+        const qreal grow = 1.5 * stroke / dpr;
+        shape.ring = shape.dot.adjusted(-grow, -grow, grow, grow);
+        shape.ringWidth = stroke / dpr;
+    }
+    return shape;
+}
 } // namespace songview
 
 // Song view: time ruler, multi-track piano roll (selected track in full
@@ -440,6 +526,17 @@ class SongView : public QWidget
     // or a key change re-resolving a numeral).
     std::optional<chord::Chord> markerChord(uint64_t tick) const;
     std::optional<chord::Chord> currentChord() const { return m_currentChord; }
+    // M12, M19: the chord and scale guide the keyboard column marks: the
+    // current chord's tones and the key in force's scale (see ChordGuide).
+    // Recomputed with currentChord / currentKey, on a track switch, a
+    // voicegroup swap and the toggle; announced by chordGuideChanged, and
+    // only then is the keyboard column repainted (playhead frames inside
+    // one region repaint nothing). View → Chord Guide (app-wide, mirrored
+    // into every tab) turns it off; on by default. Independent of the
+    // marker strip's visibility: it follows the markers, not the strip.
+    songview::ChordGuide chordGuide() const { return m_chordGuide; }
+    void setChordGuideEnabled(bool on);
+    bool chordGuideEnabled() const { return m_chordGuideOn; }
     // M10: a click on a chord band plays the chord (auditionChordMarker).
     // App-wide preference (Settings → Audio), mirrored into every tab; on
     // by default.
@@ -1188,6 +1285,8 @@ class SongView : public QWidget
     void currentKeyChanged();
     // currentChord() changed value (or spelling): see markerChord.
     void currentChordChanged();
+    // chordGuide() changed (the keyboard column has been invalidated).
+    void chordGuideChanged();
     // Jump-from-context voice navigation: the main window raises the
     // voicegroup dock and selects this slot.
     void revealVoiceRequested(int program);
@@ -1251,6 +1350,10 @@ class SongView : public QWidget
     void updateCurrentKey();
     // Recomputes currentChord(); emits currentChordChanged when it changed.
     void updateCurrentChord();
+    // Recomputes chordGuide(); when it changed, repaints the keyboard
+    // column only and emits chordGuideChanged. Cheap otherwise, so it runs
+    // with every updateCurrentMarker.
+    void updateChordGuide();
     // Starts the next pending arpeggio note (m_chordArpTimer).
     void playNextChordArpNote();
     // Adds the empty lanes (and the take's lanes) the model lacks; true
@@ -1336,6 +1439,8 @@ class SongView : public QWidget
     std::vector<DocKeySig> m_keys;              // the document's, refreshed with the markers
     std::optional<SongKey> m_currentKey;        // the key in force at markerPositionTick()
     std::optional<chord::Chord> m_currentChord; // the current marker's (currentChord)
+    songview::ChordGuide m_chordGuide;          // what the keyboard column marks
+    bool m_chordGuideOn = true;
     bool m_chordAuditionOn = true;
     int m_chordAudMaxNotes = chord::kMaxVoicingNotes;
     // The chord audition sounding or arpeggiating: its track, the keys it

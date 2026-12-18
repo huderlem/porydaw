@@ -434,6 +434,49 @@ void checkDerivedThemes(Reporter &reporter)
                      "a dark derived chord band is lost or unreadable");
     chordBandLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
                      "a light derived chord band is lost or unreadable");
+    // The keyboard's chord guide (M12, M19): a chord tone's mark reads 3:1
+    // on its key, white or black; a scale tone's mark stands 2:1 off its
+    // key yet stays clearly fainter than the chord tone's there, and the two
+    // read apart from each other. A lit key takes the keyboard's own black
+    // or white (the better of the two), which must clear 3:1 on the
+    // theme's lit fill.
+    auto chordGuideLegible = [&](const themes::Theme &theme, const char *what) {
+        const auto white = theme.color(themes::Role::song_view_piano_keyboard_natural_key);
+        const auto black = theme.color(themes::Role::song_view_piano_keyboard_black_key);
+        const auto lit = theme.color(themes::Role::song_view_piano_keyboard_active_key);
+        const auto label = theme.color(themes::Role::song_view_piano_keyboard_label);
+        const auto tone = theme.color(themes::Role::song_view_chord_guide_tone);
+        const auto toneBlack = theme.color(themes::Role::song_view_chord_guide_tone_on_black_key);
+        const auto scale = theme.color(themes::Role::song_view_chord_guide_scale);
+        const auto scaleBlack = theme.color(themes::Role::song_view_chord_guide_scale_on_black_key);
+        const double toneW = themes::contrastRatio(tone, white);
+        const double toneB = themes::contrastRatio(toneBlack, black);
+        const double scaleW = themes::contrastRatio(scale, white);
+        const double scaleB = themes::contrastRatio(scaleBlack, black);
+        const double litInk =
+            std::max(themes::contrastRatio(label, lit), themes::contrastRatio(white, lit));
+        const bool ok = toneW >= 3.0 && toneB >= 3.0 && scaleW >= 2.0 && scaleB >= 2.0 &&
+                        scaleW * 1.8 <= toneW && scaleB * 1.8 <= toneB &&
+                        themes::contrastRatio(scale, tone) >= 1.5 &&
+                        themes::contrastRatio(scaleBlack, toneBlack) >= 1.5 && litInk >= 3.0;
+        if (!ok)
+            std::fprintf(stderr,
+                         "  tone/white %.2f tone/black %.2f scale/white %.2f scale/black %.2f "
+                         "scale/tone %.2f %.2f lit %.2f\n",
+                         toneW, toneB, scaleW, scaleB, themes::contrastRatio(scale, tone),
+                         themes::contrastRatio(scaleBlack, toneBlack), litInk);
+        reporter.check(ok, what);
+    };
+    chordGuideLegible(themes::vanilla(), "a Vanilla chord guide mark is lost or unreadable");
+    chordGuideLegible(themes::darkNeutralHigh(),
+                      "a Dark Neutral High chord guide mark is lost or unreadable");
+    chordGuideLegible(themes::immaterial(), "an Immaterial chord guide mark is lost or unreadable");
+    chordGuideLegible(themes::derive(QColor("#2B2D31"), QColor("#66CCFF")),
+                      "a dark derived chord guide mark is lost or unreadable");
+    chordGuideLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
+                      "a light derived chord guide mark is lost or unreadable");
+    chordGuideLegible(themes::derive(QColor("#1E1E1E"), QColor("#FFD000")),
+                      "a yellow-accent derived chord guide mark is lost or unreadable");
     // The CPU dock: its status inks read on the window and on the status
     // bar's value field, the history's line on the chart's recessed
     // surface, and the track and the card stand apart from the window.

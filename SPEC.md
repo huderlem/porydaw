@@ -704,6 +704,33 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   Settings → Audio → Play chord markers on click off (`chordMarkerAudition`, default
   on, app-wide). It plays during playback and on locked songs. `--chordcheck` covers
   the parser, numerals, spelling and voicing; `--markercheck` the strip and audition.
+- **Chord and scale guide** (docs/markers/PLAN.md M12, M19; View → Chord Guide,
+  `view.chord_guide`, unbound, app-wide and persisted as `chordGuide`, on by
+  default): the roll's keyboard column marks, on every octave, the current chord's
+  pitch classes (`currentChord()`, slash bass included) with a dot, the root's dot
+  ringed (a pill as wide as the ring where the row has no room for one), and, while
+  a key is in force (`currentKey()`), the key's other scale tones (natural minor in
+  minor keys) with a smaller dot in a fainter ink. N.C., a plain label or no current
+  marker: scale marks only; no key either: nothing. No tonic distinction. Marks sit
+  centred 9 px from the column's left edge, clear of the right-aligned octave labels
+  and the hover chip, over the key's hover tint; they scale with the row (chord dot
+  about half the row, 2–7 px, never under 2 device pixels; scale marks only from
+  an 8 px row, no marks under 3 px, both thresholds in logical pixels so every
+  display scale agrees) and stay inside it (`songview::chordGuideShape`). Inks:
+  `song_view_chord_guide_tone` / `_tone_on_black_key` (3:1 on the fixed keys) and
+  `song_view_chord_guide_scale` / `_scale_on_black_key` (2:1 or more off each key,
+  well under the chord ink: presets about 2.3:1);
+  a key lit as sounding takes the keyboard's black or white, whichever reads on the
+  lit fill. The guide is empty while the selected track's voice at the same position
+  is a drum kit (`voice_keysplit_all`), a noise voice or a fixed-pitch sample
+  (`voice_directsound_no_resample`, which ignores the key; the `_alt` squares and
+  wave and reversed samples still follow it, so they keep the guide). `SongView::chordGuide()`
+  (`songview::ChordGuide` pitch-class masks, root, bass, tonic) is recomputed with
+  the current marker and key, on a track switch, a voicegroup swap and the toggle;
+  `chordGuideChanged` fires and only the keyboard column is invalidated when it
+  changes, so playhead frames inside one region repaint nothing. The marker strip's
+  visibility doesn't affect it. Grid rows are never tinted. `--markercheck` covers
+  it; themecheck the inks.
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
   (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle),
   plus the song's Key (the tick-0 Key Signature, None or one of the 30

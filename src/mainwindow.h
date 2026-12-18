@@ -934,7 +934,8 @@ class MainWindow : public QMainWindow
     QAction *m_noteNamesAction = nullptr;
     QAction *m_velocityLaneAction = nullptr;
     QAction *m_automationLanesAction = nullptr;
-    QAction *m_markersAction = nullptr; // View → Markers
+    QAction *m_markersAction = nullptr;    // View → Markers
+    QAction *m_chordGuideAction = nullptr; // View → Chord Guide
     QLabel *m_masterVolCaption = nullptr;
     QSpinBox *m_masterVolSpin = nullptr;
     QLabel *m_tempoCaption = nullptr;

@@ -126,12 +126,21 @@ enum class PresetColor {
     /// the chrome, tinted toward the accent hue so chord regions read apart
     /// from section labels, with the window text still 4.5:1 on it.
     marker_chord_band,
+    /// The chord guide on the piano keyboard (docs/markers/PLAN.md M12,
+    /// M19): a chord tone's mark on a white key and on a black key (3:1 on
+    /// its key, in the accent hue), and a scale tone's fainter mark on each
+    /// (a visible step off its key, well under the chord tone's contrast).
+    /// The keyboard is the same in every theme, so these differ only in hue.
+    chord_guide_tone,
+    chord_guide_tone_on_black_key,
+    chord_guide_scale,
+    chord_guide_scale_on_black_key,
     /// Sentinel for the number of authored preset colors; not rendered.
     count,
 };
 
 inline constexpr auto presetColorCount = static_cast<std::size_t>(PresetColor::count);
-static_assert(presetColorCount == 45);
+static_assert(presetColorCount == 49);
 
 constexpr PresetColor presetColorFor(Role role);
 
@@ -340,6 +349,12 @@ inline constexpr auto rolePresetColors = std::array{
     // A chord band is a tinted band; its note glyph takes the muted ink.
     PresetColor::marker_chord_band,
     PresetColor::secondary_text,
+    // The keyboard's chord guide: chord-tone and scale-tone marks per key
+    // colour.
+    PresetColor::chord_guide_tone,
+    PresetColor::chord_guide_tone_on_black_key,
+    PresetColor::chord_guide_scale,
+    PresetColor::chord_guide_scale_on_black_key,
     PresetColor::secondary_text,
 
     PresetColor::sample_waveform_ink,
@@ -413,6 +428,10 @@ constexpr PresetColors makeVanilla()
     colors.color(PresetColor::sample_loop_handle) = "#2A7292";
     colors.color(PresetColor::sample_seam_end_ink) = "#C54444";
     colors.color(PresetColor::marker_chord_band) = "#C3D8D8";
+    colors.color(PresetColor::chord_guide_tone) = "#00727C";
+    colors.color(PresetColor::chord_guide_tone_on_black_key) = "#2FD3E2";
+    colors.color(PresetColor::chord_guide_scale) = "#97A7AA";
+    colors.color(PresetColor::chord_guide_scale_on_black_key) = "#56686C";
     return colors;
 }
 
@@ -476,6 +495,10 @@ constexpr PresetColors makeDarkNeutralHigh()
     colors.color(PresetColor::sample_loop_handle) = "#4AB4E2";
     colors.color(PresetColor::sample_seam_end_ink) = "#F08D8D";
     colors.color(PresetColor::marker_chord_band) = "#3C5559";
+    colors.color(PresetColor::chord_guide_tone) = "#0B6E7C";
+    colors.color(PresetColor::chord_guide_tone_on_black_key) = "#4CC6D6";
+    colors.color(PresetColor::chord_guide_scale) = "#97A7AA";
+    colors.color(PresetColor::chord_guide_scale_on_black_key) = "#56686C";
     return colors;
 }
 
@@ -536,6 +559,10 @@ constexpr PresetColors makeImmaterial()
     colors.color(PresetColor::sample_loop_handle) = "#40B0E0";
     colors.color(PresetColor::sample_seam_end_ink) = "#EF8585";
     colors.color(PresetColor::marker_chord_band) = "#3C5660";
+    colors.color(PresetColor::chord_guide_tone) = "#00707E";
+    colors.color(PresetColor::chord_guide_tone_on_black_key) = "#3AC8D8";
+    colors.color(PresetColor::chord_guide_scale) = "#97A7AA";
+    colors.color(PresetColor::chord_guide_scale_on_black_key) = "#56686C";
     return colors;
 }
 

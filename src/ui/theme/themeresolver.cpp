@@ -631,6 +631,28 @@ Theme derive(const QColor &primary, const QColor &accent)
         keepSurfaceReadable(mixColors(theme.color(Role::song_view_marker_band), accent, 0.8),
                             theme.color(Role::song_view_marker_band), windowText);
     theme.color(Role::song_view_marker_chord_glyph) = disabledText;
+    // The keyboard's chord guide (M12, M19): chord tones in the accent hue
+    // held to 4.5:1 on the fixed white and black keys; scale tones a faint
+    // neutral, each key colour walked toward the other in 1 % steps until it
+    // stands 2.3:1 off its key.
+    {
+        const QColor whiteKey = theme.color(Role::song_view_piano_keyboard_natural_key);
+        const QColor blackKey = theme.color(Role::song_view_piano_keyboard_black_key);
+        const auto faint = [](const QColor &key, const QColor &toward, double ratio) {
+            for (int step = 1; step <= 100; ++step) {
+                const QColor candidate = mixColors(toward, key, step * 0.01);
+                if (contrastRatio(candidate, key) >= ratio)
+                    return candidate;
+            }
+            return toward;
+        };
+        theme.color(Role::song_view_chord_guide_tone) = domainInk(accent, {whiteKey}, 4.5);
+        theme.color(Role::song_view_chord_guide_tone_on_black_key) =
+            domainInk(accent, {blackKey}, 4.5);
+        theme.color(Role::song_view_chord_guide_scale) = faint(whiteKey, blackKey, 2.3);
+        theme.color(Role::song_view_chord_guide_scale_on_black_key) =
+            faint(blackKey, whiteKey, 2.3);
+    }
     theme.color(Role::song_view_add_automation_lane_action) = disabledText;
 
     // The Sample Editor waveform is a one-pixel trace on the item surface, so

@@ -216,6 +216,13 @@ enum class Role {
     // and the painted note glyph before the label.
     song_view_marker_chord_band,
     song_view_marker_chord_glyph,
+    // The chord guide on the piano keyboard (docs/markers/PLAN.md M12,
+    // M19): a chord tone's mark (dot, or ringed root) on a white key and on
+    // a black key, and a scale tone's fainter mark on each.
+    song_view_chord_guide_tone,
+    song_view_chord_guide_tone_on_black_key,
+    song_view_chord_guide_scale,
+    song_view_chord_guide_scale_on_black_key,
     song_view_add_automation_lane_action,
 
     // Sample Editor waveform trace, painted on the item surface behind it.

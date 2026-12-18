@@ -1642,6 +1642,10 @@ class PianoRoll : public TimelineSurface
         invalidateContent(QRegion(0, 0, kKeyboardW, height()));
     }
 
+    // The chord guide changed (SongView::updateChordGuide): its marks live
+    // on the keyboard column alone.
+    void invalidateKeyboard() { invalidateContent(QRegion(0, 0, kKeyboardW, height())); }
+
     // A recording take's ghost note, where the roll paints it.
     QRectF recordingNoteRect(const RecordingPreview::Note &note) const
     {
@@ -3188,6 +3192,7 @@ class PianoRoll : public TimelineSurface
         const int hovered = m_hoverKey;
         const QPen separatorPen(themes::color(themes::Role::song_view_piano_keyboard_separator), 0);
         const auto hoverGeometry = keyboardHoverGeometry(hovered);
+        const ChordGuide guide = m_sv->chordGuide();
         for (int key = 0; key < 128; key++) {
             const QRectF keyRect = this->keyRect(key, 0, kKeyboardW);
             if (keyRect.bottom() <= 0 || keyRect.top() >= height())
@@ -3222,6 +3227,8 @@ class PianoRoll : public TimelineSurface
                 h.setAlpha(80);
                 p.fillRect(hoverGeometry->highlightRect, h);
             }
+            if (!guide.empty())
+                drawChordGuideMark(p, guide, key, keyRect, sounding);
         }
         // Note-name chip on the hovered row: keys can be as short as 4px,
         // so the name gets its own fixed-size readout instead of in-row
@@ -3239,6 +3246,47 @@ class PianoRoll : public TimelineSurface
         }
         p.setPen(themes::color(themes::Role::song_view_separator));
         p.drawLine(0, 0, 0, height());
+    }
+
+    // One key's chord-guide mark (docs/markers/PLAN.md M12, M19), over the
+    // key and its hover fill. Each mark kind has an ink for white keys and
+    // one for black keys; a key lit as sounding (any theme's selection
+    // colour) takes the keyboard's own black or white, whichever stands off
+    // it, the shapes still telling root, tone and scale apart.
+    void drawChordGuideMark(QPainter &p, const ChordGuide &guide, int key, const QRectF &row,
+                            bool sounding)
+    {
+        const ChordGuideMark mark = chordGuideMark(guide, key);
+        const ChordGuideShape shape = chordGuideShape(mark, row, devicePixelRatioF());
+        if (shape.dot.isEmpty())
+            return;
+        const bool scale = mark == ChordGuideMark::Scale;
+        QColor ink;
+        if (sounding) {
+            const QColor lit = themes::color(themes::Role::song_view_piano_keyboard_active_key);
+            const QColor dark = themes::color(themes::Role::song_view_piano_keyboard_label);
+            const QColor light = themes::color(themes::Role::song_view_piano_keyboard_natural_key);
+            ink = themes::contrastRatio(dark, lit) >= themes::contrastRatio(light, lit) ? dark
+                                                                                        : light;
+        } else if (isBlackKey(key)) {
+            ink = themes::color(scale ? themes::Role::song_view_chord_guide_scale_on_black_key
+                                      : themes::Role::song_view_chord_guide_tone_on_black_key);
+        } else {
+            ink = themes::color(scale ? themes::Role::song_view_chord_guide_scale
+                                      : themes::Role::song_view_chord_guide_tone);
+        }
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(ink);
+        const qreal radius = std::min(shape.dot.width(), shape.dot.height()) / 2.0;
+        p.drawRoundedRect(shape.dot, radius, radius);
+        if (!shape.ring.isEmpty()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(ink, shape.ringWidth));
+            p.drawEllipse(shape.ring);
+        }
+        p.restore();
     }
 
     // Selects the selected track's notes intersecting the band rect.
@@ -8978,9 +9026,15 @@ class MarkerStrip : public TimelineSurface
         const qreal dpr = p.device()->devicePixelRatioF();
         const QColor chrome = themes::color(themes::Role::song_view_timeline_chrome_background);
         p.fillRect(rect(), chrome);
-        const qreal px = lyt::singlePixel();
-        p.setPen(QPen(themes::color(themes::Role::song_view_separator), px));
-        p.drawLine(0, rect().bottom(), width(), rect().bottom());
+        // Hairlines on whole device pixels: a logical pixel is 1.5 device
+        // pixels at 150 %, which would paint some edges one pixel wide and
+        // others two. The band area ends a hairline above the widget's last
+        // whole device row, where the separator runs.
+        const qreal hairPx = std::max(1.0, std::round(dpr));
+        const qreal px = hairPx / dpr;
+        const qreal bandBottom = (std::floor(height() * dpr) - hairPx) / dpr;
+        p.fillRect(QRectF(0, bandBottom, width(), px),
+                   themes::color(themes::Role::song_view_separator));
 
         const auto inset = lyt::space(Space::Two);
         p.setFont(beatRulerFont(font()));
@@ -8994,7 +9048,6 @@ class MarkerStrip : public TimelineSurface
         p.setClipRect(area, Qt::IntersectClip);
         drawPreRoll(p, m_sv, area, kGutterW, chrome);
         const std::vector<MarkerBand> layout = bands();
-        const qreal bandBottom = height() - px;
         const QColor bandFill = themes::color(themes::Role::song_view_marker_band);
         const QColor chordFill = themes::color(themes::Role::song_view_marker_chord_band);
         for (const MarkerBand &band : layout) {
@@ -9019,7 +9072,8 @@ class MarkerStrip : public TimelineSurface
             const qreal w = (focused || dragged) ? 2 * px : px;
             p.fillRect(QRectF(band.x0, 0, w, bandBottom), edge);
             if (focused) {
-                const qreal right = std::max(band.x1, band.labelRect.right() + px);
+                const qreal right =
+                    std::max(band.x1, std::round((band.labelRect.right() + px) * dpr) / dpr);
                 p.setPen(QPen(themes::color(themes::Role::song_view_selection_edge), px));
                 p.setBrush(Qt::NoBrush);
                 p.drawRect(QRectF(band.x0 + px / 2, px / 2, right - band.x0 - px, bandBottom - px));
@@ -9040,7 +9094,11 @@ class MarkerStrip : public TimelineSurface
                     continue;
                 p.setPen(QPen(chipBorder, px));
                 p.setBrush(chipFill);
-                const QRectF box = chip.rect.adjusted(px / 2, px / 2, -px / 2, -px / 2);
+                const auto snap = [dpr](qreal v) { return std::round(v * dpr) / dpr; };
+                const QRectF box =
+                    QRectF(QPointF(snap(chip.rect.left()), snap(chip.rect.top())),
+                           QPointF(snap(chip.rect.right()), snap(chip.rect.bottom())))
+                        .adjusted(px / 2, px / 2, -px / 2, -px / 2);
                 p.drawRoundedRect(box, 2 * px, 2 * px);
                 if (!chip.label.isEmpty()) {
                     p.setPen(chipText);
@@ -10545,6 +10603,7 @@ void SongView::updateSong(const MidiTimeline *timeline)
                 break;
             }
         }
+        updateChordGuide(); // its voice may be a drum kit
     }
 
     // Keep only selection ids that still resolve to a note.
@@ -10726,6 +10785,7 @@ void SongView::updateCurrentMarker(bool force)
     // Before the early return: a key edit can re-resolve the current
     // numeral marker without moving it.
     updateCurrentChord();
+    updateChordGuide();
     // Identity is the tick: a rename or any other marker edit is a list
     // change, which forces.
     const int64_t tick = current >= 0 ? int64_t(m_markers[size_t(current)].tick) : -1;
@@ -10776,6 +10836,55 @@ void SongView::updateCurrentChord()
         return;
     m_currentChord = std::move(now);
     emit currentChordChanged();
+}
+
+void SongView::setChordGuideEnabled(bool on)
+{
+    if (m_chordGuideOn == on)
+        return;
+    m_chordGuideOn = on;
+    updateChordGuide();
+}
+
+void SongView::updateChordGuide()
+{
+    songview::ChordGuide guide;
+    // A drum kit's, a noise voice's or a fixed-pitch sample's keys are not
+    // pitches: no guide there (the selected track's voice at the same
+    // position as the chord). voice_directsound_no_resample plays its sample
+    // at its own rate whatever the key; the _alt squares and wave carry the
+    // same FIX bit but only quantize their pitch, and a reversed sample
+    // (TYPE_REV) still follows the key.
+    bool pitched = true;
+    if (m_timeline && m_voicegroup && m_selectedTrack >= 0 && m_selectedTrack < 16) {
+        const int program = programAtTick(m_selectedTrack, markerPositionTick());
+        if (program >= 0 && program < VOICEGROUP_SIZE) {
+            const uint8_t type = m_voicegroup->voices[program].type;
+            const int cgb = type & VOICE_TYPE_CGB_MASK;
+            const bool split = type & (VOICE_KEYSPLIT | VOICE_KEYSPLIT_ALL);
+            pitched = !(type & VOICE_KEYSPLIT_ALL) && !(!split && cgb == VOICE_NOISE) &&
+                      !(!split && cgb == 0 && (type & VOICE_TYPE_FIX));
+        }
+    }
+    if (m_chordGuideOn && m_timeline && pitched) {
+        if (m_currentChord && !m_currentChord->noChord) {
+            for (const int pc : m_currentChord->pitchClasses())
+                guide.chordTones |= uint16_t(1u << pc);
+            guide.root = m_currentChord->root;
+            guide.bass = m_currentChord->bass;
+        }
+        if (m_currentKey) {
+            for (const int pc : m_currentKey->scalePitchClasses())
+                guide.scaleTones |= uint16_t(1u << pc);
+            guide.tonic = m_currentKey->tonicPc();
+        }
+    }
+    if (guide == m_chordGuide)
+        return;
+    m_chordGuide = guide;
+    if (m_roll)
+        m_roll->invalidateKeyboard();
+    emit chordGuideChanged();
 }
 
 namespace {
@@ -11423,6 +11532,7 @@ void SongView::setVoicegroup(const LoadedVoiceGroup *voicegroup)
     m_voicegroup = voicegroup;
     m_headers->rebuild();
     refreshTimelineViews();
+    updateChordGuide(); // a drum kit hides it
 }
 
 void SongView::setGridFeel(GridFeel feel)
@@ -12996,6 +13106,7 @@ void SongView::selectTrack(int track)
     // one track, click another's header, paste), wherever focus was.
     m_roll->setFocus();
     m_roll->invalidateContent();
+    updateChordGuide(); // a drum kit hides it
     emit selectedTrackChanged(track);
 }
 

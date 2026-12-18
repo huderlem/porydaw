@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    - Set the song's key by right-clicking the row (or in Song Settings). Key changes partway through the song show as tags in the row. Keys are saved in the `.mid` file as standard MIDI key signatures.
    - Markers named after a chord, like "Am7" or "C/E", are chord markers. They're tinted, show their Roman numeral when the song has a key ("Am7 · i7"), and clicking one plays the chord on the selected track (turn this off in `Settings -> Audio`).
    - Name a marker with a Roman numeral, like "IV" or "V7", and it shows the chord it stands for in the song's key ("IV · F").
+   - While you're in a chord marker's region, the piano keys at the left of the roll mark the chord's notes, with the root circled. When the song has a key, the other notes of its scale get a fainter dot. Turn this off with `View -> Chord Guide`.
 
 ## [1.4.0] - 2026-10-31
 
