@@ -776,6 +776,21 @@ void runEditChecks(const Check &check, scripting::ScriptHost &host, SongSession 
               "s.numerator === 3 && s.denominator === 4; })") == QStringLiteral("true"),
           "setTimeSig did not land");
     oneEntryThenUndo("Sink", "the kitchen-sink transaction is not one undo entry");
+    // edit.endUnterminatedNotes: a raw orphan note-on gets an end, and a
+    // second call finds nothing left.
+    {
+        const int before = doc.unterminatedNoteCount();
+        check(run("porydaw.edit.transaction('Ends', function () {"
+                  "  var e = porydaw.edit, tr = porydaw.song.tracks()[0];"
+                  "  e.insertRawEvent(tr.chunk, {tick: 5, status: 0x90 | tr.channel, data0: 61, "
+                  "data1: 100});"
+                  "  var n = e.endUnterminatedNotes();"
+                  "  if (e.endUnterminatedNotes() !== 0) throw new Error('second');"
+                  "  return n; })") == QString::number(before + 1) &&
+                  doc.unterminatedNoteCount() == 0,
+              "edit.endUnterminatedNotes did not end every unterminated note");
+        oneEntryThenUndo("Ends", "the endUnterminatedNotes transaction is not one undo entry");
+    }
     check(run("porydaw.edit.transaction('Bad', function () { porydaw.edit.addNotes(99, []); })")
                   .isNull() &&
               hasMessage(messages, QStringLiteral("console"), 2, QStringLiteral("no such track")),

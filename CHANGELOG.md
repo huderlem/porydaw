@@ -5,7 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-Nothing, yet.
+
+## Added
+- Songs with unterminated `note on` commands will now automatically end them when importing a MIDI file, or by showing the user a banner with a button to end them.
 
 ## [1.4.0] - 2026-10-31
 

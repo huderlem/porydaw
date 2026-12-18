@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 
+#include "core/noteends.h"
 #include "project/songregistry.h"
 #include "project/voicegroupsource.h"
 #include "ui/layout.h"
@@ -649,6 +650,11 @@ SmfFile NewSongWizard::songFile() const
     removeRedundantSetterEvents(&smf);
     if (m_analysisPage->rescaleSelected())
         rescaleDivision(&smf, m_sound->cfg().extendedClocks ? 48 : 24);
+    // Last, on the final ticks: a note-on with no end fails mid2agb, so the
+    // import gives each one an end (core/noteends.h). After the rescale, so
+    // its floor can't collapse a repaired note to zero length, and so the
+    // minimum length is a beat of the division the song keeps.
+    endUnterminatedNotes(&smf);
     return smf;
 }
 

@@ -26,6 +26,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QUndoStack>
+#include <QVBoxLayout>
 #include <QWizardPage>
 #include <algorithm>
 #include <cmath>
@@ -451,6 +452,10 @@ int MainWindow::runDraftCheck(const QString &projectRoot)
             banner ? banner->findChild<QLabel *>(QStringLiteral("draftBannerText")) : nullptr;
         QPushButton *save = saveButtonOf(draftA);
         check(banner && banner == draftA->draftBanner, "the draft tab has no banner");
+        check(!draftA->noteEndBanner &&
+                  !draftA->view->findChild<QWidget *>(QStringLiteral("noteEndBanner")) &&
+                  !m_endNotesAction->isEnabled(),
+              "a song without unterminated notes shows the note-end warning");
         check(text && text->text() ==
                           QStringLiteral("<i>%1</i> isn't saved to your project yet.").arg(labelA),
               "the draft banner's text is not the plan's");
@@ -1902,8 +1907,19 @@ int MainWindow::runDraftCheck(const QString &projectRoot)
             imported ? QStringLiteral("mus_draftcheck_imp") : QStringLiteral("mus_draftcheck_new");
         const QStringList vgArgs = vgCatalog(root).groupArgs;
         const ReservedSongNames reserved = reservedSongNames();
+        // The imported file carries an unterminated note: import ends it
+        // silently, so the draft never shows the note-end warning.
+        SmfFile importSmf = draftSmf();
+        {
+            SmfEvent open;
+            open.tick = 12;
+            open.status = 0x90;
+            open.data0 = 64;
+            open.data1 = 100;
+            importSmf.tracks[1].events.push_back(open);
+        }
         std::unique_ptr<NewSongWizard> wizard =
-            imported ? std::make_unique<NewSongWizard>(&m_project, draftSmf(),
+            imported ? std::make_unique<NewSongWizard>(&m_project, importSmf,
                                                        QStringLiteral("draftcheck_import.mid"),
                                                        vgArgs, reserved)
                      : std::make_unique<NewSongWizard>(&m_project, vgArgs, reserved);
@@ -1934,6 +1950,8 @@ int MainWindow::runDraftCheck(const QString &projectRoot)
                     .arg(imported ? QStringLiteral("Imported") : QStringLiteral("Created"), label),
             "the wizard's finish did not say it opened a draft");
         check(treeFingerprint(root) == before, "the wizard's finish wrote into the project");
+        check(s->doc.unterminatedNoteCount() == 0 && !s->noteEndBanner,
+              "the wizard's draft kept an unterminated note");
         PromptAnswerer prompt(QMessageBox::Discard, modalFail);
         closeTab(m_tabs->indexOf(s->view));
         check(prompt.answered() && !sessionForLabel(label),
@@ -2905,7 +2923,97 @@ int MainWindow::runDraftCheck(const QString &projectRoot)
         }
     }
 
-    // 25. Quit with a draft open (last: the window is closed afterwards):
+    // 25. Unterminated notes (mid2agb refuses them): a song with any shows
+    // a warning strip over the tab — above the draft banner — with the
+    // count and an End unterminated notes button, and Edit → End
+    // Unterminated Notes is enabled. The button's edit (one undo entry)
+    // hides it, undo brings it back, redo hides it again, a raw edit that
+    // orphans a note-on shows it, and the menu command ends that one.
+    {
+        const QString name = QStringLiteral("mus_draftcheck_ends");
+        SmfFile smf = draftSmf();
+        for (const uint64_t tick : {uint64_t(0), uint64_t(12)}) {
+            SmfEvent open;
+            open.tick = tick;
+            open.status = 0x90;
+            open.data0 = 62;
+            open.data1 = 100;
+            smf.tracks[1].events.push_back(open);
+        }
+        std::stable_sort(smf.tracks[1].events.begin(), smf.tracks[1].events.end(),
+                         [](const SmfEvent &a, const SmfEvent &b) { return a.tick < b.tick; });
+        if (!check(openDraftSong(smf, name, QStringLiteral("MUS_DRAFTCHECK_ENDS"), player, cfg,
+                                 QString(), &error),
+                   "the note-end draft did not open")) {
+            std::fprintf(stderr, "draftcheck: %s\n", qUtf8Printable(error));
+            return failures;
+        }
+        SongSession *s = m_active;
+        QWidget *banner = s->view->findChild<QWidget *>(QStringLiteral("noteEndBanner"));
+        auto *text =
+            banner ? banner->findChild<QLabel *>(QStringLiteral("noteEndBannerText")) : nullptr;
+        auto *button =
+            banner ? banner->findChild<QPushButton *>(QStringLiteral("noteEndButton")) : nullptr;
+        const auto shown = [&] { return banner && !banner->isHidden(); };
+        if (check(banner && banner == s->noteEndBanner && text && button,
+                  "a song with unterminated notes has no note-end warning")) {
+            check(shown() && s->doc.unterminatedNoteCount() == 2 &&
+                      text->text() ==
+                          QStringLiteral("2 notes have no end and will fail the ROM build.") &&
+                      button->text() == QStringLiteral("End unterminated notes") &&
+                      button->isEnabled() && button->focusPolicy() == Qt::NoFocus,
+                  "the note-end warning does not show the count and its button");
+            auto *layout = qobject_cast<QVBoxLayout *>(s->view->layout());
+            check(layout && s->draftBanner &&
+                      layout->indexOf(banner) < layout->indexOf(s->draftBanner),
+                  "the note-end warning is not above the draft banner");
+            check(m_endNotesAction->isEnabled(),
+                  "Edit → End Unterminated Notes is disabled with notes to end");
+            if (!shotsDir.isEmpty()) {
+                resize(1280, 800);
+                show();
+                QApplication::processEvents();
+                check(grab().toImage().save(shotsDir + QStringLiteral("/note-end-warning.png")),
+                      "could not save the note-end warning screenshot");
+                hide();
+                QApplication::processEvents();
+            }
+            const int entries = s->doc.undoStack()->count();
+            button->click();
+            QApplication::processEvents(); // the click is queued
+            check(s->doc.unterminatedNoteCount() == 0 && !shown() &&
+                      !m_endNotesAction->isEnabled() && s->doc.undoStack()->count() == entries + 1,
+                  "the button did not end the notes as one undo entry and hide the warning");
+            s->doc.undoStack()->undo();
+            check(shown() && s->doc.unterminatedNoteCount() == 2 && m_endNotesAction->isEnabled(),
+                  "undo did not bring the note-end warning back");
+            s->doc.undoStack()->redo();
+            check(!shown() && !m_endNotesAction->isEnabled(),
+                  "redo did not hide the note-end warning");
+            SmfEvent orphan;
+            orphan.tick = 30;
+            orphan.status = 0x90;
+            orphan.data0 = 70;
+            orphan.data1 = 100;
+            s->doc.insertRawEvent(1, orphan);
+            check(shown() &&
+                      text->text() ==
+                          QStringLiteral("1 note has no end and will fail the ROM build.") &&
+                      m_endNotesAction->isEnabled(),
+                  "a raw edit orphaning a note-on did not show the note-end warning");
+            m_endNotesAction->trigger();
+            check(!shown() && s->doc.unterminatedNoteCount() == 0,
+                  "Edit → End Unterminated Notes did not end the note");
+        }
+        PromptAnswerer prompt(QMessageBox::Discard, modalFail);
+        closeTab(m_tabs->indexOf(s->view));
+        check(prompt.answered() && !sessionForLabel(name),
+              "the note-end draft did not close through the prompt");
+        check(!m_endNotesAction->isEnabled(),
+              "End Unterminated Notes stays enabled after its tab closed");
+    }
+
+    // 26. Quit with a draft open (last: the window is closed afterwards):
     // Cancel keeps it; a save then commits it and the quit goes ahead
     // unprompted; Discard of a partly committed draft removes what the
     // failed save wrote.

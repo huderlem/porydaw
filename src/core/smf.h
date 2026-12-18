@@ -126,3 +126,12 @@ struct SmfFile {
 // input. SmfFile::read calls this, so everything past the parse layer deals
 // in format 1; it stays callable directly for in-memory files.
 void convertToFormat1(SmfFile *smf);
+
+// Where an event inserted into a chunk's (tick-sorted) event list lands:
+// the end of its tick group, so the group's existing events keep their
+// relative order (mid2agb stable-sorts, so same-tick order is significant),
+// then pulled back so the canonical intra-tick order holds — setup events
+// (program change, CC, bend and later channel types) ahead of same-tick
+// notes, note ends ahead of same-tick note-ons. Every editor insert uses
+// this one rule (SongDocument::applyOps, endUnterminatedNotes).
+size_t smfCanonicalInsertIndex(const std::vector<SmfEvent> &evs, const SmfEvent &ev);

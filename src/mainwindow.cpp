@@ -806,6 +806,15 @@ void MainWindow::buildUi()
         editMenu->addAction(tr("Song Se&ttings..."), this, &MainWindow::openSongSettings);
     keys.attach(QStringLiteral("edit.song_settings"), m_settingsAction);
     m_settingsAction->setEnabled(false);
+    // mid2agb refuses a note-on with no end; enabled while the active song
+    // has one (syncNoteEndAction), next to the tab's warning banner.
+    m_endNotesAction = editMenu->addAction(tr("End &Unterminated Notes"), this, [this] {
+        if (m_active)
+            endUnterminatedNotes(*m_active);
+    });
+    m_endNotesAction->setObjectName(QStringLiteral("editEndUnterminatedNotesAction"));
+    keys.attach(QStringLiteral("edit.end_unterminated_notes"), m_endNotesAction);
+    m_endNotesAction->setEnabled(false);
     editMenu->addSeparator();
     // App-wide preferences (output level, GBA engine, theme, font,
     // shortcuts) live in one window; not song-scoped, so always enabled.
@@ -2010,6 +2019,7 @@ void MainWindow::activateSession(SongSession *session, bool force)
     m_exportWavAction->setEnabled(loaded);
     m_exportBundleAction->setEnabled(editable);
     m_settingsAction->setEnabled(editable);
+    syncNoteEndAction();
     m_closeTabAction->setEnabled(loaded);
     m_eventListAction->setEnabled(loaded);
     {
@@ -2577,6 +2587,9 @@ SongSession *MainWindow::populateSession(
     // here, and the restored splitter sizes and scroll must fit the view
     // without it.
     updateDraftBanner(*session);
+    // load() doesn't publish: a song replaced in place needs its warning
+    // re-read here.
+    updateNoteEndBanner(*session);
 
     // A draft has no view state of its own (a sidecar under its label
     // belongs to some earlier song of that name).
@@ -2795,6 +2808,7 @@ bool MainWindow::openBundle(const QString &path, QString *errorOut)
     session->view->setDocument(&session->doc);
     session->view->setTopBanner(createBundleBanner(*session));
     refreshBundleBanners();
+    updateNoteEndBanner(*session);
 
     const int index = m_tabs->addTab(session->view, bundleTabTitle(song.label));
     m_tabs->setTabToolTip(index, QDir::toNativeSeparators(canonical));
@@ -2899,6 +2913,80 @@ void MainWindow::updateDraftBanner(SongSession &session)
         save->setToolTip(tr("Write the song's .mid into %1 and register it (the same as Save).")
                              .arg(QDir(session.root).dirName()));
     }
+}
+
+void MainWindow::updateNoteEndBanner(SongSession &session)
+{
+    const int count = session.doc.unterminatedNoteCount();
+    if (count == 0 && !session.noteEndBanner)
+        return;
+    if (!session.noteEndBanner) {
+        auto *banner = new QFrame;
+        banner->setObjectName(QStringLiteral("noteEndBanner"));
+        // Colored by the theme stylesheet, like the draft and bundle banners.
+        banner->setFrameShape(QFrame::NoFrame);
+        auto *row = new QHBoxLayout(banner);
+        row->setContentsMargins(8, 4, 8, 4);
+        auto *icon = new QLabel(banner);
+        const int iconSize = banner->style()->pixelMetric(QStyle::PM_SmallIconSize);
+        icon->setPixmap(
+            banner->style()->standardIcon(QStyle::SP_MessageBoxWarning).pixmap(iconSize, iconSize));
+        row->addWidget(icon);
+        auto *text = new QLabel(banner);
+        text->setObjectName(QStringLiteral("noteEndBannerText"));
+        row->addWidget(text);
+        row->addStretch(1);
+        auto *fix = new QPushButton(tr("End unterminated notes"), banner);
+        fix->setObjectName(QStringLiteral("noteEndButton"));
+        // No keyboard focus: Space must keep toggling playback in the tab.
+        fix->setFocusPolicy(Qt::NoFocus);
+        SongSession *s = &session;
+        // Queued: the edit hides this banner, which must not happen inside
+        // its own click.
+        connect(
+            fix, &QPushButton::clicked, this,
+            [this, s] {
+                for (const auto &session : m_sessions) {
+                    if (session.get() == s) {
+                        endUnterminatedNotes(*s);
+                        return;
+                    }
+                }
+            },
+            Qt::QueuedConnection);
+        row->addWidget(fix);
+        session.view->setTopBanner(banner);
+        session.noteEndBanner = banner;
+    }
+    if (auto *text =
+            session.noteEndBanner->findChild<QLabel *>(QStringLiteral("noteEndBannerText"))) {
+        text->setText(count == 1
+                          ? tr("1 note has no end and will fail the ROM build.")
+                          : tr("%1 notes have no end and will fail the ROM build.").arg(count));
+    }
+    if (auto *fix =
+            session.noteEndBanner->findChild<QPushButton *>(QStringLiteral("noteEndButton"))) {
+        const bool locked = session.doc.isLocked(); // a bundle tab is read-only
+        fix->setEnabled(!locked);
+        fix->setToolTip(locked ? tr("This song is read-only.")
+                               : tr("Give each note an end: at the next note on the same key, "
+                                    "otherwise at the end of the song, never past the loop end. "
+                                    "Undoable."));
+    }
+    session.noteEndBanner->setVisible(count > 0);
+}
+
+void MainWindow::endUnterminatedNotes(SongSession &session)
+{
+    if (session.doc.isLocked())
+        return;
+    session.doc.endUnterminatedNotes();
+}
+
+void MainWindow::syncNoteEndAction()
+{
+    m_endNotesAction->setEnabled(m_active && !m_active->doc.isLocked() &&
+                                 m_active->doc.unterminatedNoteCount() > 0);
 }
 
 void MainWindow::refreshBundleBanners()
@@ -3134,6 +3222,10 @@ void MainWindow::showCpuProfile(SongSession &session)
 
 void MainWindow::onDocumentChanged(SongSession &session)
 {
+    // Ahead of the audio gate: the warning is about the file, not playback.
+    updateNoteEndBanner(session);
+    if (&session == m_active)
+        syncNoteEndAction();
     if (!m_audioOk)
         return;
     const bool active = &session == m_active;

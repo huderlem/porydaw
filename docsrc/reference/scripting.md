@@ -207,6 +207,7 @@ var ids = porydaw.edit.transaction("Insert chord", function () {
 | `mergeTrack(i, target, {notesOnly?})` | Merges track `i` into track `target`, then deletes track `i` |
 | `moveTrack(i, target)` | Moves the track to a different index |
 | `renameTrack(i, name)` | Renames the track |
+| `endUnterminatedNotes()` | Gives every note that has no end (mid2agb refuses to build those) an end: at the next note on the same key, otherwise at the end of the song (never past the loop end, never zero-length). Returns the number of notes ended |
 | `transposeSelection(dKey)` | Moves the selected notes up or down a set number of keys |
 | `nudgeSelection("left"\|"right")` | Nudes the selected notes right or left, identical to using the keyboard Left/Right arrow keys |
 | `moveRange(start, end, scope, dTick)` | Moves all notes and events in the given range by `dTick` ticks |

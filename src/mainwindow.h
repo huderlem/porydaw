@@ -605,6 +605,15 @@ class MainWindow : public QMainWindow
     // session is a draft, its text following the label; removed once it
     // isn't (committed, or replaced in place by another song).
     void updateDraftBanner(SongSession &session);
+    // The warning strip above a tab's ruler while its song has unterminated
+    // notes (SongSession::noteEndBanner): the count, and an End unterminated
+    // notes button. Follows SongDocument::unterminatedNoteCount on load and
+    // every documentChanged; hidden at zero.
+    void updateNoteEndBanner(SongSession &session);
+    // Edit → End Unterminated Notes on the session's document.
+    void endUnterminatedNotes(SongSession &session);
+    // The menu command's enabled state: the active tab's count > 0.
+    void syncNoteEndAction();
     void importBundle(SongSession &session);
     // Applies an accepted import plan to the open project, reloads it, and
     // opens the imported song in a new editable tab. bundleTab, the tab the
@@ -922,6 +931,7 @@ class MainWindow : public QMainWindow
     QAction *m_exportWavAction = nullptr;
     QAction *m_exportBundleAction = nullptr;
     QAction *m_settingsAction = nullptr;
+    QAction *m_endNotesAction = nullptr;
     QAction *m_eventListAction = nullptr;
     QAction *m_velocityColorsAction = nullptr;
     QAction *m_noteNamesAction = nullptr;

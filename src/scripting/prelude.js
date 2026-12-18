@@ -389,6 +389,7 @@
             renameTrack: function (track, name) {
                 edit.renameTrack(trackArg(track, "edit.renameTrack"), String(name));
             },
+            endUnterminatedNotes: function () { return edit.endUnterminatedNotes(); },
             moveRange: function (start, end, scope, dTick) {
                 return edit.moveRange(start, end, scope || {}, dTick || 0);
             },

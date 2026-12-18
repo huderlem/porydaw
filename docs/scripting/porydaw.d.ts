@@ -269,6 +269,7 @@ declare namespace porydaw {
         function mergeTrack(track: number, target: number, options?: { notesOnly?: boolean }): boolean;
         function moveTrack(track: number, target: number): boolean;
         function renameTrack(track: number, name: string): void;
+        function endUnterminatedNotes(): number;
         function transposeSelection(dKey: number): boolean;
         function nudgeSelection(direction: "left" | "right"): boolean;
         function insertRawEvent(chunk: number, event: RawEventSpec): void;

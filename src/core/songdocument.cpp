@@ -11,6 +11,7 @@
 #include <tuple>
 
 #include "core/miditimeline.h"
+#include "core/noteends.h"
 #include "project/songregistry.h"
 
 // Declared in songdocument.h: the event list's summary column shares it.
@@ -431,6 +432,7 @@ void SongDocument::adopt(SmfFile smf, const SongInfo &song)
     m_undoStack.clear();
     mintUnassignedNoteIds();
     rebuildTrackMap();
+    m_unterminatedNotes = countUnterminatedNotes(m_smf);
     // A (re)load replaces the whole document: bump the revision so anything
     // resolved against the previous contents (a pending setNotesVelocities,
     // stale DocNotes) can never match again. Deliberately NOT published:
@@ -540,6 +542,9 @@ TrackRemap SongDocument::trackRemap(const TrackMapState &before,
 void SongDocument::publishMutation(TrackRemap remap)
 {
     m_revision++;
+    // Before the signals: receivers read it straight away (the warning
+    // banner). Linear, once per mutation — never per paint.
+    m_unterminatedNotes = countUnterminatedNotes(m_smf);
     if (!remap.isIdentity())
         emit tracksRemapped(std::move(remap));
     emit documentChanged();
@@ -2262,6 +2267,26 @@ void SongDocument::moveRawEvent(int smfTrack, size_t index, size_t destIndex)
     pushEdit(tr("reorder event"), std::move(ops));
 }
 
+int SongDocument::endUnterminatedNotes()
+{
+    const NoteEndPlan plan = planUnterminatedNoteEnds(m_smf);
+    if (plan.notes == 0)
+        return 0;
+    std::vector<EditOp> ops;
+    for (size_t t = 0; t < plan.ends.size(); t++) {
+        if (plan.ends[t].empty())
+            continue;
+        EditOp op;
+        op.type = EditOp::InsertEvents;
+        op.smfTrack = int(t);
+        op.events = plan.ends[t];
+        op.limits = plan.limits[t];
+        ops.push_back(std::move(op));
+    }
+    pushEdit(tr("end %n unterminated note(s)", nullptr, plan.notes), std::move(ops));
+    return m_locked ? 0 : plan.notes;
+}
+
 void SongDocument::setTrackEndTick(int smfTrack, uint64_t tick)
 {
     if (smfTrack < 0 || smfTrack >= int(m_smf.tracks.size()))
@@ -2820,38 +2845,10 @@ void SongDocument::applyOps(std::vector<EditOp> &ops)
                 mintNoteId(&op.event);
                 op.preservesNoteId = true;
             }
-            // End of the tick group, so unedited same-tick data keeps its
-            // original relative order (mid2agb stable-sorts by time+type, so
-            // same-type order within a tick is significant).
-            auto it = std::upper_bound(evs.begin(), evs.end(), op.event.tick,
-                                       [](uint64_t t, const SmfEvent &e) { return t < e.tick; });
-            // Setup events (program change, CC, bend) must precede same-tick
-            // notes or the note plays with the stale value — both here and in
-            // mid2agb, which keeps file order within a tick.
-            if (op.event.isChannel() && op.event.typeNibble() >= 0xB) {
-                while (it != evs.begin()) {
-                    const SmfEvent &prev = *std::prev(it);
-                    if (prev.tick != op.event.tick || !prev.isChannel() || prev.typeNibble() > 0x9)
-                        break;
-                    --it;
-                }
-            }
-            // A note end must precede same-tick note-ons: pairing (here and
-            // in mid2agb) gives every note-on the first same-key end that
-            // follows it, so an end landing after an on at the same tick
-            // gets claimed by that later note — the earlier note swallows
-            // its neighbors and the real end goes orphaned. Canonical
-            // intra-tick order is setup events, note ends, note-ons.
-            if (op.event.isChannel() && op.event.isNoteEnd()) {
-                while (it != evs.begin()) {
-                    const SmfEvent &prev = *std::prev(it);
-                    if (prev.tick != op.event.tick || !prev.isNoteOn())
-                        break;
-                    --it;
-                }
-            }
-            op.index = size_t(it - evs.begin());
-            evs.insert(it, op.event);
+            // The tick's canonical position (setup events, note ends,
+            // note-ons), shared with endUnterminatedNotes' batch merge.
+            op.index = smfCanonicalInsertIndex(evs, op.event);
+            evs.insert(evs.begin() + long(op.index), op.event);
             op.oldEndTick = track.endTick;
             if (op.event.tick > track.endTick)
                 track.endTick = op.event.tick;
@@ -2923,6 +2920,14 @@ void SongDocument::applyOps(std::vector<EditOp> &ops)
                                               engineTrackForChunk(op.smfTrackTo)));
             moveChunk(m_smf.tracks, op.smfTrack, op.smfTrackTo);
             break;
+        case EditOp::InsertEvents: {
+            SmfTrack &track = m_smf.tracks[op.smfTrack];
+            op.oldEndTick = track.endTick;
+            // limits index the chunk as planned; redo replays onto the
+            // same state (undo restored it), so they stay valid.
+            op.indices = insertEventsCanonical(&track, op.events, &op.limits);
+            break;
+        }
         }
     }
 }
@@ -2968,6 +2973,24 @@ void SongDocument::revertOps(std::vector<EditOp> &ops)
                                               engineTrackForChunk(op.smfTrack)));
             moveChunk(m_smf.tracks, op.smfTrackTo, op.smfTrack);
             break;
+        case EditOp::InsertEvents: {
+            // One compaction pass dropping the recorded (ascending) indices.
+            SmfTrack &track = m_smf.tracks[op.smfTrack];
+            auto &evs = track.events;
+            size_t out = 0, drop = 0;
+            for (size_t i = 0; i < evs.size(); i++) {
+                if (drop < op.indices.size() && op.indices[drop] == i) {
+                    drop++;
+                    continue;
+                }
+                if (out != i)
+                    evs[out] = std::move(evs[i]);
+                out++;
+            }
+            evs.resize(out);
+            track.endTick = op.oldEndTick;
+            break;
+        }
         }
     }
 }

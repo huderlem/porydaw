@@ -68,6 +68,8 @@ const Def kDefs[] = {
     {"edit.redo", Context::Global, QT_TR_NOOP("Edit"), QT_TR_NOOP("Redo"), QKeySequence::Redo, ""},
     {"edit.song_settings", Context::Global, QT_TR_NOOP("Edit"), QT_TR_NOOP("Song Settings"),
      QKeySequence::UnknownKey, ""},
+    {"edit.end_unterminated_notes", Context::Global, QT_TR_NOOP("Edit"),
+     QT_TR_NOOP("End Unterminated Notes"), QKeySequence::UnknownKey, ""},
     // The platform Preferences key where there is one (⌘, on macOS);
     // Ctrl+, everywhere the platform leaves it unbound.
     {"edit.settings", Context::Global, QT_TR_NOOP("Edit"), QT_TR_NOOP("Settings"),
