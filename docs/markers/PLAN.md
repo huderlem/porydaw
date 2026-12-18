@@ -27,7 +27,7 @@ M1–M19 CONFIRMED by the user 2026-12-18 ("drive to completion").
 |---|---|---|
 | M1 | Storage | A marker is a standard **MIDI Marker meta (0x06)** in the conductor chunk. No sidecar data. Markers written by other DAWs appear in the strip with no import step. Other text metas (0x01 text, lyrics, cue points) are not markers and stay event-list only. |
 | M2 | Model | A marker is a **point with text**. Its region runs to the next marker (or the song end). The span before the first marker is unlabelled. At most one marker per tick: adding at an occupied tick edits the existing one. |
-| M3 | Text rules | Free text, trimmed, 1–64 characters, Latin-1 printable only (what every reader in the code base decodes). The four mid2agb strings `[`, `]`, `][`, `:` are refused with a status message. Existing 0x06 metas that break these rules still display, read-only text until renamed. A marker never sits past the song end (chunk 0's end-of-track): placing one there would lengthen the built song. |
+| M3 | Text rules | Free text, trimmed, 1–64 characters, Latin-1 printable only (what every reader in the code base decodes). The four mid2agb strings `[`, `]`, `][`, `:` are refused with a status message. Existing 0x06 metas that break these rules still display, read-only text until renamed. A marker never goes past the song end, `markerTickLimit`: placing one further would lengthen the built song. mid2agb writes an output track per chunk and channel with a sounding note and ends it at the later of its chunk's end-of-track and chunk 0's, so chunk 0 (where markers go) may grow up to the earliest end of the chunks with notes, never below its own end (final review; first built as chunk 0's end, which in mus_cable_car is tick 0). |
 | M4 | Strip | A new fixed-height row directly under the ruler, scrolling and zooming with it. Each region paints as a band with its label elided to fit; a band too narrow for any text shows only its left edge tick. View → Markers toggles the row (QSettings, app-wide, default on). |
 | M5 | Editing | Double-click empty strip: add at the snapped grid line and open an inline editor. Double-click a label or F2: rename. Drag a marker's left edge: move (snapped, Alt = unsnapped, as elsewhere). Right-click: Rename / Delete / Select region. Delete key with a marker focused deletes. A command `markers.addAtCursor` (default `Shift+M`) adds at the edit cursor. Every edit is one undo step. Adds and moves stop at the song end: a drag clamps to it, a double-click past it adds nothing (with a status message). |
 | M6 | Navigation | Single click on a band places the edit cursor at the region start. "Select region" (menu, or Ctrl+double-click) sets the time selection to the region. Commands `markers.previous` / `markers.next` move the edit cursor (no default keys: `Ctrl+Left` / `Ctrl+Right` are the roll's Nudge in the same context). |
@@ -172,7 +172,7 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
    so clusters read as nothing). Inherently ambiguous sets resolve by the bass
    (C6 / Am7, Csus2 / Gsus4) or, for symmetric dim7 and aug, the lowest key.
    The command is `markers.add_from_selection` (unbound), the note-menu item
-   "Add Marker from Selection"; the selection is the selected track's (notes
+   "Add marker from selection…" (sentence case after the final review); the selection is the selected track's (notes
    never span tracks), and a drum kit / noise / fixed-pitch voice there names
    nothing (`SongView::trackPitchedAt`, shared with the guide). The prefill is
    compared against the editor's text before it, so Enter on an untouched
@@ -197,6 +197,32 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
    place; `edit.setKey` at a tick with no key event writes nothing when the
    key equals the one in force; `edit.setMarker` needs string text and
    `setKey`'s `minor` a boolean; `song.markers()` walks the key list once.
+
+**As built (final review).** `markerTickLimit` was chunk 0's end-of-track,
+far too strict: in 365 of 531 vanilla songs the conductor chunk ends before
+the chunks with notes (in 88 by a bar or more), and in mus_cable_car, mus_rayquaza_appears,
+mus_rg_game_freak and se_roulette_ball at tick 0, so markers could only go at
+tick 0. From mid2agb's `ReadMidiTracks`: a chunk and channel produce an output
+track exactly when the channel has a note-on of nonzero velocity and nonzero
+length (`s_minNote`); every other event only feeds such a track. `MergeEvents`
+ends that track at the later of its chunk's end-of-track and chunk 0's, and
+nothing else lengthens the final wait (other metas are skipped; a marker or key
+meta resets mid2agb's running status, which porydaw's writer already does after
+every meta). So the limit is the minimum over the chunks with a note-on of
+max(chunk end, chunk 0's end), or chunk 0's end when none has one; zero-length
+notes count (a stricter limit, never a longer build). A move may go up to the
+later of the marker's own chunk end and the limit; Delete Track pulls rescues
+back to the limit of the song after the delete. Proven by a one-off run over all
+531 vanilla .mid files (midi.cfg flags each): a marker and a key at the limit gave
+531 byte-identical .s files (365 songs' limits moved past chunk 0's end), and
+`--markercheck` keeps six songs plus a stretched one through the real mid2agb.
+Also: Add marker from selection no longer clamps a start past the limit (it
+could rename an unrelated marker at the limit; now it is refused with the
+song-end message); an open inline editor closes writing nothing when an edit
+under it (an Undo from the menu, a script) moves, removes or renames its marker,
+or adds one at a new marker's tick; the note menu item is "Add marker from
+selection…"; a double-click on a band first acts as its click (cursor, chord
+audition), as documented in the manual.
 
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,

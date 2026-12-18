@@ -57,7 +57,8 @@ which part of the song you're looking at.
   same.
 
 Click a marker to put the edit cursor at the start of its region; during playback
-this jumps playback there. The marker you're in (where the playhead is while
+this jumps playback there. A double-click on a marker acts as a click first, so it
+also moves the edit cursor (and plays a chord marker's chord). The marker you're in (where the playhead is while
 playing, or the edit cursor while stopped) is underlined in the row, so you can
 always tell which part you're hearing.
 
@@ -66,8 +67,10 @@ To step from marker to marker with the keyboard, give *Go to Previous Marker* an
 Markers). Previous jumps to the start of the region you're in first, like the
 previous button on a CD player.
 
-Markers can't go past the end of the song: dragging one there stops at the end,
-and double-clicking past the end does nothing.
+Markers can't go past the end of the song, because there they would make the built
+song longer. The end here is where the first of the song's tracks runs out, so a
+track that ends early can hold it back. Dragging a marker stops there, and
+double-clicking past it does nothing.
 
 Every change can be undone. Markers are saved in the song's `.mid` file as
 standard MIDI markers, so they also show up in other music programs, and they never
@@ -156,7 +159,7 @@ markers on click`.
 ### Naming a marker after the notes
 
 Select the notes of a chord in the roll, right-click one of them and choose **Add
-Marker from Selection**. A new marker opens for naming where the earliest selected
+marker from selection...**. A new marker opens for naming where the earliest selected
 note starts (exactly there, not on the grid), with the chord those notes make
 already filled in, like `Am`, `G7` or `C/E`. Press Enter to keep it, or just type to
 replace it. Escape, or clicking somewhere else without changing the name, adds

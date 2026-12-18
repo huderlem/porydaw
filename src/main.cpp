@@ -149,9 +149,12 @@ int runCpuProfileCheck(const QString &projectRoot, const QString &songLabel);
 // markercheck.cpp; the marker strip (docs/markers/PLAN.md steps 1-4): marker
 // and key reading, edits, undo, text rules and ripples in the document, the
 // strip and its key chips driven offscreen, View → Markers, Song Settings'
-// Key row. Writes the song's .mid into the
-// project: scratch copy only. Redirects QSettings itself.
-int runMarkerCheck(const QString &projectRoot, const QString &songLabel);
+// Key row; with mid2agb (an explicit path, else the project's built one),
+// that a marker and a key at markerTickLimit leave the built .s unchanged.
+// Writes the song's .mid into the project: scratch copy only. Redirects
+// QSettings itself.
+int runMarkerCheck(const QString &projectRoot, const QString &songLabel,
+                   const QString &mid2agbPath = QString());
 // chordcheck.cpp; chord symbols and Roman numerals (docs/markers/PLAN.md §3,
 // step 4): parsing, numeral derivation, key-aware spelling, voicing
 // (self-contained, no project needed).
@@ -280,8 +283,10 @@ int main(int argc, char *argv[])
     if (cpuProfileCheck >= 0 && cpuProfileCheck + 2 < args.size())
         return runCpuProfileCheck(args[cpuProfileCheck + 1], args[cpuProfileCheck + 2]);
     const int markerCheck = args.indexOf(QStringLiteral("--markercheck"));
-    if (markerCheck >= 0 && markerCheck + 2 < args.size())
-        return runMarkerCheck(args[markerCheck + 1], args[markerCheck + 2]);
+    if (markerCheck >= 0 && markerCheck + 2 < args.size()) {
+        const QString mid2agb = markerCheck + 3 < args.size() ? args[markerCheck + 3] : QString();
+        return runMarkerCheck(args[markerCheck + 1], args[markerCheck + 2], mid2agb);
+    }
     const int recCheck = args.indexOf(QStringLiteral("--reccheck"));
     if (recCheck >= 0 && recCheck + 2 < args.size())
         return runRecordCheck(args[recCheck + 1], args[recCheck + 2]);

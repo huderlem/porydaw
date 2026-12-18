@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    - Markers named after a chord, like "Am7" or "C/E", are chord markers. They're tinted, show their Roman numeral when the song has a key ("Am7 · i7"), and clicking one plays the chord on the selected track (turn this off in `Settings -> Audio`).
    - Name a marker with a Roman numeral, like "IV" or "V7", and it shows the chord it stands for in the song's key ("IV · F").
    - While you're in a chord marker's region, the piano keys at the left of the roll mark the chord's notes, with the root circled. When the song has a key, the other notes of its scale get a fainter dot. Turn this off with `View -> Chord Guide`.
-   - Select some notes and right-click them for *Add Marker from Selection*: it adds a marker where the first note starts, already named after the chord the notes make ("Am", "C/E"). Press Enter to keep the name or type your own. It's also a command you can give a key in `Settings -> Keyboard Shortcuts`.
+   - Select some notes and right-click them for *Add marker from selection…*: it adds a marker where the first note starts, already named after the chord the notes make ("Am", "C/E"). Press Enter to keep the name or type your own. It's also a command you can give a key in `Settings -> Keyboard Shortcuts`.
    - Plugins can read and edit markers and keys, and read chord names, through `porydaw.song.markers()`, `porydaw.song.keys()`, the new `porydaw.edit` marker and key functions, and `porydaw.music`. The new *Chord Stamp* example plugin writes the song's chord markers into a track as chords.
 
 ## [1.4.0] - 2026-10-31

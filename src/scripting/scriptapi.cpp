@@ -426,22 +426,14 @@ QVariantMap chordToVariant(const chord::Chord &c, const std::optional<SongKey> &
 
 std::optional<SongKey> parseKeyName(const QString &name)
 {
-    const QString t = name.simplified();
+    QString t = name.simplified();
     if (t.isEmpty())
         return std::nullopt;
-    static const char kLetters[] = "CDEFGAB";
-    static constexpr int kLetterPc[7] = {0, 2, 4, 5, 7, 9, 11};
-    const char16_t first = t[0].toUpper().unicode();
-    const char *hit = first < 128 && first ? std::strchr(kLetters, char(first)) : nullptr;
-    if (!hit)
+    t[0] = t[0].toUpper(); // "a minor" as "A minor"
+    qsizetype i = 0;
+    chord::SpelledNote tonic;
+    if (!chord::readNote(t, &i, &tonic))
         return std::nullopt;
-    const int letter = int(hit - kLetters);
-    int accidental = 0;
-    qsizetype i = 1;
-    if (i < t.size() && (t[i] == u'#' || t[i] == u'b')) {
-        accidental = t[i] == u'#' ? 1 : -1;
-        i++;
-    }
     const QString mode = t.mid(i).trimmed();
     bool minor;
     if (mode.isEmpty() || mode.compare(QLatin1String("major"), Qt::CaseInsensitive) == 0 ||
@@ -453,17 +445,13 @@ std::optional<SongKey> parseKeyName(const QString &name)
         minor = true;
     else
         return std::nullopt;
-    const int pc = ((kLetterPc[letter] + accidental) % 12 + 12) % 12;
-    const std::vector<SongKey> keys = SongKey::forTonic(pc, minor);
+    const std::vector<SongKey> keys = SongKey::forTonic(tonic.pitchClass(), minor);
     if (keys.empty())
         return std::nullopt;
     // The signature that spells the tonic as typed (F# vs Gb major), else
     // the first (A# major has none: Bb major).
-    QString spelled(QLatin1Char(kLetters[letter]));
-    if (accidental)
-        spelled += QLatin1Char(accidental > 0 ? '#' : 'b');
     for (const SongKey &key : keys) {
-        if (key.tonicName() == spelled)
+        if (key.tonicName() == tonic.name())
             return key;
     }
     return keys.front();
@@ -3216,7 +3204,8 @@ bool EditApi::setMarker(double tick, const QString &text)
         throwError(QStringLiteral("edit.setMarker: ") +
                    SongView::markerTextErrorMessage(error, text));
     } else if (at > d->markerTickLimit() && !d->findMarker(at, nullptr)) {
-        throwError(QStringLiteral("edit.setMarker: tick %1 is past the end of the song (%2)")
+        throwError(QStringLiteral("edit.setMarker: tick %1 is past song.markerTickLimit (%2): "
+                                  "a marker there would lengthen the built song")
                        .arg(at)
                        .arg(d->markerTickLimit()));
     } else {
@@ -3240,8 +3229,10 @@ bool EditApi::moveMarker(double from, double to)
     } else if (a != b) {
         changed = d->moveMarker(a, b);
         if (!changed)
-            throwError(
-                QStringLiteral("edit.moveMarker: tick %1 is past the end of the song").arg(b));
+            throwError(QStringLiteral("edit.moveMarker: tick %1 is past what the built song "
+                                      "allows (song.markerTickLimit, or the marker's own "
+                                      "chunk end)")
+                           .arg(b));
     }
     done();
     return changed;
@@ -3281,14 +3272,15 @@ bool EditApi::setKey(double tick, const QVariantMap &spec)
     }
     const uint64_t at = clampTick(tick);
     if (key) {
-        // A key event already at the tick changes in place (even past the
-        // song end: that grows nothing, and an equal key is no change). A
+        // A key event already at the tick changes in place (even past
+        // markerTickLimit: that grows nothing, and an equal key is no change). A
         // new one equal to the key in force is no change either, as in the
         // strip's picker.
         if (d->findKeySig(at, nullptr))
             changed = d->setKey(at, *key);
         else if (at > d->markerTickLimit())
-            throwError(QStringLiteral("edit.setKey: tick %1 is past the end of the song (%2)")
+            throwError(QStringLiteral("edit.setKey: tick %1 is past song.markerTickLimit (%2): "
+                                      "a key there would lengthen the built song")
                            .arg(at)
                            .arg(d->markerTickLimit()));
         else if (d->keyAt(at) != key)

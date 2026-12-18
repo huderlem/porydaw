@@ -1031,13 +1031,13 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
     refused(QStringLiteral("porydaw.edit.setMarker(100, 'x'.repeat(65))"), "at most 64",
             "markers: an over-long label was not refused");
     refused(QStringLiteral("porydaw.edit.setMarker(porydaw.song.markerTickLimit + 1, 'Late')"),
-            "past the end of the song", "markers: a marker past the song end was not refused");
+            "lengthen the built song", "markers: a marker past the song end was not refused");
     refused(QStringLiteral("porydaw.edit.moveMarker(97, 150)"), "no marker at tick 97",
             "markers: moving a missing marker was not refused");
     refused(QStringLiteral("porydaw.edit.moveMarker(96, 192)"), "another marker is at tick 192",
             "markers: moving onto another marker was not refused");
     refused(QStringLiteral("porydaw.edit.moveMarker(96, porydaw.song.markerTickLimit + 1)"),
-            "past the end of the song", "markers: moving past the song end was not refused");
+            "past what the built song allows", "markers: moving past the song end was not refused");
     refused(QStringLiteral("porydaw.edit.setKey(0, 9)"), "sharps must be an integer",
             "markers: sharps 9 was not refused");
     refused(QStringLiteral("porydaw.edit.setKey(0, 'H minor')"), "not a key name",
@@ -1045,7 +1045,7 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
     refused(QStringLiteral("porydaw.edit.setKey(0, true)"), "expected sharps",
             "markers: a boolean key was not refused");
     refused(QStringLiteral("porydaw.edit.setKey(porydaw.song.markerTickLimit + 1, 'C major')"),
-            "past the end of the song", "markers: a key past the song end was not refused");
+            "lengthen the built song", "markers: a key past the song end was not refused");
 
     // Argument types: text must be a string, minor a boolean.
     refused(QStringLiteral("porydaw.edit.setMarker(100)"), "expected the marker's text",
@@ -1096,10 +1096,10 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
         "markers: renaming a marker / changing a key past the song end failed or grew a chunk");
     check(threw(QStringLiteral("porydaw.edit.transaction('Far2', function () {"
                                "  porydaw.edit.setKey(F + 1, 'C major'); })"),
-                "past the end of the song") &&
+                "lengthen the built song") &&
               threw(QStringLiteral("porydaw.edit.transaction('Far3', function () {"
                                    "  porydaw.edit.setMarker(F + 1, 'New'); })"),
-                    "past the end of the song"),
+                    "lengthen the built song"),
           "markers: a new marker or key past the song end was not refused");
     undo.undo();
     undo.undo();

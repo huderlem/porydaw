@@ -281,8 +281,8 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   quality, pitchClasses, tones, keys (the audition voicing), numeral}`),
   `song.keys()` / `song.keyAt(tick)` (`{tonic, tonicName, minor, sharps, name,
   scale}`), `song.markerTickLimit`; `edit.setMarker/moveMarker/deleteMarker/
-  setKey/deleteKey` (the marker text rules and the song end throw for a new
-  marker or key; one already past the end renames / changes in place; a new key
+  setKey/deleteKey` (the marker text rules and `markerTickLimit` throw for a new
+  marker or key; one already past it renames / changes in place; a new key
   equal to the key in force is no change); the pure
   `porydaw.music.parseChord/detectChord/parseKey`. The bundled
   `plugins/examples/chord-stamp` writes each chord marker's voicing into the
@@ -588,10 +588,17 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   name writes nothing, an untouched name — even a foreign one the editor shows cut
   to 64 characters — writes nothing); drag an edge to move (snapped, Alt on the
   clock grid; never onto another marker). A marker never goes past the song end
-  (`SongDocument::markerTickLimit`, chunk 0's end-of-track; a move also stays within
-  the marker's own chunk end): inserting past a chunk's end would grow it, and
-  mid2agb ends every track at the later of its own and the seq chunk's end, so the
-  built song would gain a longer final wait. A drag clamps to the end, a
+  (`SongDocument::markerTickLimit`): inserting past a chunk's end grows it, and
+  mid2agb (`ReadMidiTracks`, `MergeEvents`) writes one output track per chunk and
+  channel with a note-on of nonzero velocity and length, ending it at the later of
+  its chunk's end and the seq chunk's (chunk 0's). So chunk 0, where new markers go,
+  may grow up to the earliest such end over the chunks with notes (chunk 0's own end
+  when no chunk has notes or chunk 0 has); zero-length notes count too (stricter,
+  never longer). Chunk 0 often ends well before the music (in mus_cable_car at tick
+  0). A move may also go up to the marker's own chunk end when that is later. Delete
+  Track measures the limit on the song left after the delete. `--markercheck` builds
+  six vanilla songs (and one with a chunk stretched a bar) through mid2agb with a
+  marker and a key at the limit and requires a byte-identical .s. A drag clamps to the end, a
   double-click past it adds nothing and says so in the status bar, and the menu's
   Add marker here is disabled there. Right-click for Add marker here / Rename /
   Delete / Select region (the time selection over the region) / Hide Markers; a
@@ -652,13 +659,13 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   tick, the picker preset to the key in force; choosing the key already in force
   there writes nothing) — or, while the song has no key, Set song key… at tick 0. The picker: tonic (the mode's 15 signatures by pitch
   class, both spellings of an enharmonic pair) and Major / Minor; switching mode
-  keeps the tonic and its flat side where it can. Keys never go past chunk 0's end
-  (`markerTickLimit`, as markers). One undo step each (`SongDocument::setKey` —
+  keeps the tonic and its flat side where it can. Keys never go past `markerTickLimit`
+  (as markers). One undo step each (`SongDocument::setKey` —
   changes the key at the tick in place or adds one — and `deleteKey`). Ripple: as
   markers (whole-song edits only; a gap at tick 0 leaves a tick-0 key; Move/Delete
   Track keep valid keys in the first chunk — Delete Track pulls a marker or key
-  past chunk 0's end back to that end, or drops it when one of its kind is already
-  there, so the build never gets longer; malformed 0x59 metas go with a deleted
+  past the post-delete `markerTickLimit` back to it, or drops it when one of its
+  kind is already there, so the build never gets longer; malformed 0x59 metas go with a deleted
   chunk), and on a whole-song delete the last
   key inside the span moves to the seam — unless a key sits exactly at the span's
   end (it shifts onto the seam itself), the span reaches the song end, or it
@@ -743,11 +750,12 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   changes, so playhead frames inside one region repaint nothing. The marker strip's
   visibility doesn't affect it. Grid rows are never tinted. `--markercheck` covers
   it; themecheck the inks.
-- **Marker from selection** (docs/markers/PLAN.md M13): the note menu's Add Marker
-  from Selection (enabled on editable songs) and `markers.add_from_selection`
+- **Marker from selection** (docs/markers/PLAN.md M13): the note menu's Add marker
+  from selection… (enabled on editable songs) and `markers.add_from_selection`
   (Markers category, unbound) open the strip's inline editor at the earliest
-  selected note's start tick, exactly (no snap; clamped to `markerTickLimit`),
-  showing the strip if hidden; a marker already there opens for rename. The editor
+  selected note's start tick, exactly (no snap), showing the strip if hidden; a
+  marker already there opens for rename. With none there, a start past
+  `markerTickLimit` is refused with the strip's song-end message and nothing opens. The editor
   is prefilled with the chord the selected notes spell (`chord::detectChord`,
   spelled in the key in force there) and the text is selected, so Return writes it
   (the unchanged-text rule compares against the text as opened before the prefill)

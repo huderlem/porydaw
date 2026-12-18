@@ -221,7 +221,11 @@ declare namespace porydaw {
         function markers(): Marker[];
         function keys(): (Key & { tick: number })[];
         function keyAt(tick: number): Key | null;
-        /** The last tick a marker or key may sit at (the song end). */
+        /**
+         * The last tick a new marker or key can go at without making the built
+         * song longer: the earliest end-of-track of the chunks with notes, never
+         * before the first (conductor) chunk's end. Usually the song end.
+         */
         const markerTickLimit: number;
         function tracks(): Track[];
         function notes(opts?: TickRange & { track?: number; selectedOnly?: boolean }): Note[];

@@ -4,14 +4,17 @@
 #include <QContextMenuEvent>
 #include <QDeadlineTimer>
 #include <QDialog>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFontMetricsF>
 #include <QImage>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QProcess>
 #include <QRadioButton>
 #include <QScrollBar>
 #include <QSettings>
@@ -65,8 +68,10 @@
 // one whose region runs past it (moved to the seam), shifts the later
 // ones, keeps one per tick; track- and lane-scoped ripples never move a
 // marker; Move Track and Delete Track keep the markers (in chunk 0). No
-// marker is added past chunk 0's end or moved past its own chunk's end
-// (the build would get longer); a whole-song delete reaching the song end
+// marker is added past markerTickLimit (the earliest end of a chunk with
+// notes, never below chunk 0's end) or moved past the later of that and its
+// own chunk's end (the build would get longer); a whole-song delete reaching
+// the song end
 // rescues nothing, and loop commands are never part of the marker stream.
 //
 // Strip, driven offscreen in a standalone SongView: directly under the
@@ -116,8 +121,8 @@
 // untouched by every key edit, writes an untouched file back byte for byte;
 // keyAt is none before the first key and the latest at or before the tick
 // across modulations; set (in place, or new in chunk 0), change and remove
-// are one undo step each with byte-exact undo, refuse a key past chunk 0's
-// end and out-of-range signatures; whole-song inserts shift keys (a tick-0
+// are one undo step each with byte-exact undo, refuse a key past
+// markerTickLimit and out-of-range signatures; whole-song inserts shift keys (a tick-0
 // key stays for a gap at 0), track-scoped ripples never move them, and a
 // whole-song delete rescues the last key inside to the seam unless one sits
 // at the cut's end, the cut reaches the song end, or it equals the key in
@@ -180,8 +185,18 @@
 // item (disabled when locked) and the unbound markers.add_from_selection
 // command reach it. Only Return writes an untouched prefill: a focus-out
 // leaves a new tick empty and an existing marker as it was (an edited
-// prefill commits). A foreign marker past chunk 0's end renames in place
+// prefill commits). A foreign marker past markerTickLimit renames in place
 // through the strip without growing a chunk; a new one there is refused.
+//
+// Final review, on a song shaped like mus_cable_car (a conductor chunk with
+// no notes ending at 0): the limit is the earliest end of a chunk with
+// notes; Delete Track rescues against the limit of the song left; Add
+// marker from selection past the limit is refused (it once clamped and
+// renamed the marker at the limit); an open inline editor closes writing
+// nothing when an Undo or an edit moves, removes or renames its marker, or
+// adds one at a new marker's tick, and stays open for edits elsewhere. With
+// mid2agb, a marker and a key at the limit leave six vanilla songs' .s (and
+// a stretched one's) byte-identical, a beat further changes it.
 //
 // Window: View → Markers is on by default, hides and shows the strip,
 // persists, and the strip's own Hide unchecks it. View → Chord Guide is on
@@ -543,7 +558,7 @@ void checkDocument(const SongInfo &info, const SmfFile &injected, const QByteArr
         const std::vector<uint64_t> endsBefore = ends();
         const uint64_t limit = doc.markerTickLimit();
         check(limit == injected.tracks[0].endTick && limit > 7 * bar,
-              "markerTickLimit is not chunk 0's end");
+              "markerTickLimit is not this song's chunk 0 end");
         const int before = undo->index();
         check(!doc.setMarker(limit + 1, QStringLiteral("Past")) &&
                   !doc.setMarker(limit + 4 * bar, QStringLiteral("Far past")) &&
@@ -932,7 +947,7 @@ void checkKeyDocument(const SongInfo &info, const SmfFile &base, uint64_t u)
         check(doc.smf().write() == bytes, "keys: undoing the removes did not restore the bytes");
     }
 
-    // Placement: never past chunk 0's end (the build would get longer).
+    // Placement: never past markerTickLimit (the build would get longer).
     {
         const auto ends = [&] {
             std::vector<uint64_t> out;
@@ -1091,8 +1106,9 @@ void checkTrackOps(const SongInfo &info)
     insertEvent(smf.tracks[0], textMeta(0, 0x59, QByteArray("\x00\x01", 2)));
     insertEvent(smf.tracks[1], textMeta(288, 0x59, QByteArray("\x01\x00", 2)));
     insertEvent(smf.tracks[1], textMeta(300, 0x59, QByteArray("\x09\x00", 2)));
-    // Chunk ends 432 / 384 / 480: the marker limit is chunk 0's (the seq
-    // chunk mid2agb stretches every track to), not the latest one.
+    // Chunk ends 432 / 384 / 480, every chunk with notes: the marker limit
+    // is chunk 0's (the seq chunk mid2agb stretches every track to), not the
+    // latest one.
     smf.tracks[0].endTick = 432;
     smf.tracks[2].endTick = 480;
     SongInfo draft = info;
@@ -1130,11 +1146,18 @@ void checkTrackOps(const SongInfo &info)
     check(doc.markerTickLimit() == 432 && !doc.setMarker(460, QStringLiteral("Late")) &&
               markerList(doc) == before && doc.smf().tracks[0].endTick == 432,
           "a marker was added past chunk 0's end (inside a later chunk's)");
-    // A marker never moves past its own chunk's end (chunk 1: 384).
-    check(!doc.moveMarker(192, 420) && markerList(doc) == before && doc.moveMarker(96, 420) &&
+    // A marker moves past its own chunk's end (chunk 1: 384) only up to the
+    // limit: chunk 1's output track ends with chunk 0's end (432) anyway.
+    check(!doc.moveMarker(192, 433) && markerList(doc) == before && doc.moveMarker(96, 420) &&
               doc.smf().tracks[0].endTick == 432 && doc.smf().tracks[1].endTick == 384,
-          "a move past the marker's own chunk end was not refused");
+          "a move past the limit was not refused, or a move inside it failed");
     doc.undoStack()->undo();
+    check(doc.moveMarker(192, 432) && doc.smf().tracks[1].endTick == 432 &&
+              doc.smf().tracks[0].endTick == 432 && doc.markerTickLimit() == 432,
+          "a chunk 1 marker did not move past its chunk's end up to the limit");
+    doc.undoStack()->undo();
+    check(markerList(doc) == before && doc.smf().tracks[1].endTick == 384,
+          "undoing the move past chunk 1's end did not restore it");
     const auto nonMarkers = [&](size_t chunk) {
         std::vector<SmfEvent> out;
         for (const SmfEvent &ev : doc.smf().tracks[chunk].events) {
@@ -1167,9 +1190,10 @@ void checkTrackOps(const SongInfo &info)
     check(markerList(doc) == before, "undoing the track delete changed the markers");
 }
 
-// Delete Track never grows chunk 0 (the build would get longer): a rescued
-// marker or key past chunk 0's end lands on it, or is dropped when one of
-// its kind already sits there. A malformed key goes with its chunk.
+// Delete Track never grows chunk 0 past the limit (the build would get
+// longer): a rescued marker or key past the post-delete markerTickLimit
+// lands on it, or is dropped when one of its kind already sits there. A
+// malformed key goes with its chunk.
 void checkDeleteTrackClamp(const SongInfo &info)
 {
     SmfFile smf;
@@ -1242,6 +1266,55 @@ void checkDeleteTrackClamp(const SongInfo &info)
     check(!malformedLeft, "clamp: a malformed key outlived its deleted chunk");
     doc.undoStack()->undo();
     check(doc.smf().write() == bytes, "clamp: undoing the track delete did not restore the file");
+
+    // A conductor chunk with no notes that ends at 0 (mus_cable_car's
+    // shape): the limit is the earliest end of a chunk with notes, measured
+    // on the song after the delete. Chunk 1 (deleted) ends at 800 with a
+    // marker at 600 and a key at 700; chunk 2 ends at 1000 (both kept as is,
+    // chunk 0 grows to 700) or at 500 (both pulled back to 500).
+    for (const uint64_t end2 : {uint64_t(1000), uint64_t(500)}) {
+        SmfFile cc;
+        cc.division = 24;
+        cc.tracks.resize(3);
+        for (int c = 1; c < 3; c++) {
+            SmfTrack &tr = cc.tracks[size_t(c)];
+            SmfEvent on;
+            on.status = uint8_t(0x90 | c);
+            on.data0 = 60;
+            on.data1 = 100;
+            SmfEvent off = on;
+            off.tick = 48;
+            off.data1 = 0;
+            insertEvent(tr, on);
+            insertEvent(tr, off);
+        }
+        insertEvent(cc.tracks[1], textMeta(600, 0x06, "Mid"));
+        insertEvent(cc.tracks[1], textMeta(700, 0x59, QByteArray("\x01\x00", 2)));
+        cc.tracks[0].endTick = 0;
+        cc.tracks[1].endTick = 800;
+        cc.tracks[2].endTick = end2;
+        SongDocument ccDoc;
+        if (!check(ccDoc.loadDraft(cc, draft, &error), "clamp: the conductor song did not load"))
+            return;
+        check(ccDoc.markerTickLimit() == std::min<uint64_t>(800, end2) &&
+                  !ccDoc.setMarker(std::min<uint64_t>(800, end2) + 1, QStringLiteral("Past")),
+              "clamp: the limit is not the earliest end of a chunk with notes");
+        int doomed = -1;
+        for (int t = 0; t < ccDoc.engineTrackCount(); t++) {
+            if (ccDoc.smfTrackFor(t) == 1)
+                doomed = t;
+        }
+        if (!check(doomed >= 0, "clamp: no track in the conductor song's chunk 1"))
+            return;
+        ccDoc.deleteTrack(doomed);
+        const uint64_t markerAt = end2 > 800 ? 600 : end2;
+        const uint64_t keyAt = end2 > 800 ? 700 : end2;
+        check(markerList(ccDoc) == std::vector<std::pair<uint64_t, QString>>{{markerAt, "Mid"}} &&
+                  keyList(ccDoc) == std::vector<std::pair<uint64_t, QString>>{{keyAt, "G major"}} &&
+                  ccDoc.smf().tracks[0].endTick == std::max(markerAt, keyAt) &&
+                  ccDoc.smf().tracks[0].endTick <= ccDoc.markerTickLimit(),
+              "clamp: Delete Track did not rescue against the limit of the song left");
+    }
 }
 
 // --------------------------------------------------------------- strip
@@ -3720,7 +3793,7 @@ void checkFromSelection(const SongInfo &info, uint64_t bar)
             undo->undo();
     }
 
-    // A foreign marker past chunk 0's end (in a longer chunk) renames in
+    // A foreign marker past markerTickLimit (in a longer chunk) renames in
     // place through the strip; the chunk ends stay as they were.
     {
         const uint64_t limit = doc.markerTickLimit();
@@ -3828,7 +3901,7 @@ void checkFromSelection(const SongInfo &info, uint64_t bar)
             qobject_cast<QMenu *>(item->parent())->hide();
         item = menuItem(false);
         check(item && item->isEnabled() &&
-                  item->text() == SongView::tr("Add Marker from Selection"),
+                  item->text() == SongView::tr("Add marker from selection…"),
               "from selection: the note menu's item is missing or disabled");
         if (item) {
             item->trigger();
@@ -3863,6 +3936,310 @@ void checkFromSelection(const SongInfo &info, uint64_t bar)
     while (undo->index() > base)
         undo->undo();
     check(!doc.findMarker(at, nullptr), "from selection: undoing everything left a marker");
+}
+
+// Add marker from selection past markerTickLimit, and an open editor whose
+// marker changes under it (final review), on a song shaped like
+// mus_cable_car: a conductor chunk with no notes ending at 0, chunk 1's
+// notes ending at 384 (the limit), chunk 2's at 960 with an A minor chord at
+// 600 and another at 200.
+void checkLimitAndStaleEditor(const SongInfo &info)
+{
+    SmfFile smf;
+    smf.division = 24;
+    smf.tracks.resize(3);
+    const auto note = [&](int chunk, uint64_t tick, uint8_t key) {
+        SmfEvent on;
+        on.tick = tick;
+        on.status = uint8_t(0x90 | chunk);
+        on.data0 = key;
+        on.data1 = 100;
+        SmfEvent off = on;
+        off.tick += 48;
+        off.data1 = 0;
+        insertEvent(smf.tracks[size_t(chunk)], on);
+        insertEvent(smf.tracks[size_t(chunk)], off);
+    };
+    note(1, 0, 60);
+    for (const uint64_t tick : {uint64_t(200), uint64_t(600)}) {
+        for (const uint8_t key : {uint8_t(57), uint8_t(60), uint8_t(64)})
+            note(2, tick, key);
+    }
+    smf.tracks[0].endTick = 0;
+    smf.tracks[1].endTick = 384;
+    smf.tracks[2].endTick = 960;
+    SongInfo draft = info;
+    draft.hasCfg = false;
+    QString error;
+    SongDocument doc;
+    if (!check(doc.loadDraft(smf, draft, &error), "limit edges: the synthetic song did not load"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    check(doc.markerTickLimit() == 384 && doc.setMarker(384, QStringLiteral("End")) &&
+              doc.smf().tracks[0].endTick == 384,
+          "limit edges: the limit is not chunk 1's end, or a marker there failed");
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    QStringList status;
+    QObject::connect(&view, &SongView::statusMessage, &view,
+                     [&](const QString &text) { status << text; });
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "limit edges: no marker strip"))
+        return;
+    const auto editor = [&] {
+        return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+    };
+    const auto editorOpen = [&] { return editor() && !editor()->isHidden(); };
+    int chunk2Track = -1;
+    for (int t = 0; t < doc.engineTrackCount(); t++) {
+        if (doc.smfTrackFor(t) == 2)
+            chunk2Track = t;
+    }
+    if (!check(chunk2Track >= 0, "limit edges: no track in chunk 2"))
+        return;
+    view.selectTrack(chunk2Track);
+    const auto selectChord = [&](uint32_t tick) {
+        view.setSelection({{tick, 57}, {tick, 60}, {tick, 64}});
+    };
+
+    // Past the limit: refused with the song-end message; nothing opens, and
+    // the marker at the limit keeps its name (it was once renamed here).
+    selectChord(600);
+    {
+        uint64_t tick = 0;
+        const int before = undo->index();
+        status.clear();
+        check(view.selectionChordName(&tick) == QStringLiteral("Am") && tick == 600,
+              "limit edges: a chord past the limit did not name Am at its own tick");
+        check(!view.addMarkerFromSelection() && !editorOpen() && !status.isEmpty() &&
+                  status.last().contains(QStringLiteral("end of the song")) &&
+                  markerText(doc, 384) == QStringLiteral("End") && undo->index() == before,
+              "limit edges: Add marker from selection past the limit opened an editor, said "
+              "nothing, or touched the marker at the limit");
+    }
+    // Inside it: the prefilled editor at the selection's start.
+    selectChord(200);
+    check(view.addMarkerFromSelection() && editorOpen() &&
+              editor()->text() == QStringLiteral("Am") && !doc.findMarker(200, nullptr),
+          "limit edges: Add marker from selection inside the limit did not open at the chord");
+    if (editorOpen())
+        key(editor(), Qt::Key_Escape);
+
+    // An open editor whose marker an edit moves, removes or renames under
+    // it (an Undo from the menu, a script) closes writing nothing; a new
+    // marker's editor closes when one lands at its tick; an edit elsewhere
+    // leaves it open.
+    const int base = undo->index();
+    check(doc.setMarker(96, QStringLiteral("Undoable")) && view.beginMarkerEdit(96) && editorOpen(),
+          "limit edges: the editor did not open on Undoable");
+    if (editorOpen())
+        editor()->setText(QStringLiteral("Renamed"));
+    undo->undo();
+    QCoreApplication::processEvents();
+    check(!editorOpen(), "limit edges: an Undo removing the edited marker left the editor open");
+    if (editor())
+        key(editor(), Qt::Key_Return);
+    check(!doc.findMarker(96, nullptr) && undo->index() == base,
+          "limit edges: Return after an Undo removed the edited marker added one");
+
+    check(doc.setMarker(96, QStringLiteral("Verse")) && view.beginMarkerEdit(96) && editorOpen(),
+          "limit edges: the editor did not open on Verse");
+    if (editorOpen())
+        editor()->setText(QStringLiteral("Chorus"));
+    doc.moveMarker(96, 144);
+    QCoreApplication::processEvents();
+    check(!editorOpen() && !doc.findMarker(96, nullptr) &&
+              markerText(doc, 144) == QStringLiteral("Verse"),
+          "limit edges: a move of the edited marker left the editor open or wrote at the old "
+          "tick");
+
+    check(view.beginMarkerEdit(144) && editorOpen(),
+          "limit edges: the editor did not open on the moved Verse");
+    if (editorOpen())
+        editor()->setText(QStringLiteral("Mine"));
+    doc.setMarker(144, QStringLiteral("Theirs"));
+    QCoreApplication::processEvents();
+    check(!editorOpen() && markerText(doc, 144) == QStringLiteral("Theirs"),
+          "limit edges: a rename under the editor left it open or was overwritten");
+
+    check(view.beginMarkerEdit(48) && editorOpen() && !doc.findMarker(48, nullptr),
+          "limit edges: the editor did not open for a new marker");
+    if (editorOpen())
+        editor()->setText(QStringLiteral("New"));
+    doc.setMarker(48, QStringLiteral("Taken"));
+    QCoreApplication::processEvents();
+    check(!editorOpen() && markerText(doc, 48) == QStringLiteral("Taken") &&
+              markerEventsAt(doc, 48) == 1,
+          "limit edges: a marker added under a new marker's editor left it open");
+
+    check(view.beginMarkerEdit(48) && editorOpen(),
+          "limit edges: the editor did not open on Taken");
+    if (editorOpen())
+        editor()->setText(QStringLiteral("Kept"));
+    doc.setMarker(240, QStringLiteral("Elsewhere"));
+    QCoreApplication::processEvents();
+    check(editorOpen(), "limit edges: an edit to another marker closed the editor");
+    if (editorOpen())
+        key(editor(), Qt::Key_Return);
+    check(markerText(doc, 48) == QStringLiteral("Kept"),
+          "limit edges: the editor left open by an unrelated edit did not commit");
+}
+
+// Through the real mid2agb (final review): for songs whose limit is far
+// past chunk 0's end (mus_cable_car's and mus_rayquaza_appears' chunk 0
+// ends at 0), whose limit is well past it (mus_rg_credits) and ordinary
+// songs, a marker and a key placed exactly at markerTickLimit and saved
+// build the same .s as the original file; one tick further is refused;
+// and a raw marker a beat past the limit does change the .s (the check can
+// see a longer build). Then the same on mus_cable_car with one chunk ending
+// a bar later than the others.
+void checkBuildLimit(const QString &projectRoot, const QString &mid2agbArg)
+{
+    const QString mid2agb =
+        mid2agbArg.isEmpty() ? projectRoot + QStringLiteral("/tools/mid2agb/mid2agb") : mid2agbArg;
+    if (!QFileInfo::exists(mid2agb)) {
+        std::printf("markercheck: SKIP the build-limit check: mid2agb not found at %s\n",
+                    qUtf8Printable(mid2agb));
+        return;
+    }
+    QTemporaryDir tmp;
+    if (!check(tmp.isValid(), "build limit: no temp dir"))
+        return;
+    DecompProject project;
+    QString error;
+    if (!check(project.open(projectRoot, &error), "build limit: the project did not open"))
+        return;
+    const auto compile = [&](const QString &dir, const QString &name, const QByteArray &mid,
+                             const QStringList &flags) {
+        QDir(tmp.path()).mkpath(dir);
+        // Same basename in every dir, so the derived asm labels match.
+        const QString midPath = tmp.path() + QLatin1Char('/') + dir + QLatin1Char('/') + name;
+        const QString sPath = midPath.left(midPath.size() - 4) + QStringLiteral(".s");
+        {
+            QFile f(midPath);
+            if (!f.open(QIODevice::WriteOnly) || f.write(mid) != mid.size())
+                return QByteArray();
+        }
+        QProcess proc;
+        proc.start(mid2agb, QStringList() << flags << midPath << sPath);
+        if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit ||
+            proc.exitCode() != 0)
+            return QByteArray();
+        QFile out(sPath);
+        return out.open(QIODevice::ReadOnly) ? out.readAll() : QByteArray();
+    };
+    const QStringList labels = {
+        QStringLiteral("mus_cable_car"),  QStringLiteral("mus_rayquaza_appears"),
+        QStringLiteral("mus_rg_credits"), QStringLiteral("mus_awaken_legend"),
+        QStringLiteral("mus_route101"),   QStringLiteral("mus_littleroot"),
+    };
+    QByteArray stretchBase;
+    SongInfo stretchInfo;
+    QStringList stretchFlags;
+    for (const QString &label : labels) {
+        const SongInfo *song = nullptr;
+        for (const SongInfo &s : project.songs()) {
+            if (s.label == label && s.isPlayable())
+                song = &s;
+        }
+        const auto expect = [&](bool ok, const char *what) {
+            return check(
+                ok, qPrintable(
+                        QStringLiteral("build limit %1: %2").arg(label, QString::fromUtf8(what))));
+        };
+        if (!expect(song != nullptr, "the song is missing"))
+            continue;
+        QFile in(song->midPath);
+        const QByteArray orig = in.open(QIODevice::ReadOnly) ? in.readAll() : QByteArray();
+        SongDocument doc;
+        if (!expect(!orig.isEmpty() && doc.load(*song, &error), "the song did not load"))
+            continue;
+        const uint64_t limit = doc.markerTickLimit();
+        const uint64_t end0 = doc.smf().tracks[0].endTick;
+        const SongKey key{doc.keyAt(limit).value_or(SongKey{}).sf == 3 ? 4 : 3, true};
+        expect(!doc.findMarker(limit, nullptr) &&
+                   doc.setMarker(limit, QStringLiteral("At the limit")) && doc.setKey(limit, key),
+               "a marker or key at the limit was refused");
+        expect(!doc.setMarker(limit + 1, QStringLiteral("Past")) &&
+                   !doc.setKey(limit + 1, SongKey{-2, false}) && !doc.moveMarker(limit, limit + 1),
+               "a marker or key one tick past the limit was not refused");
+        if (!expect(doc.save(&error), "the save failed"))
+            continue;
+        QFile saved(song->midPath);
+        const QByteArray edited = saved.open(QIODevice::ReadOnly) ? saved.readAll() : QByteArray();
+        const QString name = QFileInfo(song->midPath).fileName();
+        const QStringList flags = doc.cfg().rawFlags;
+        const QByteArray origS = compile(QStringLiteral("orig"), name, orig, flags);
+        const QByteArray editedS = compile(QStringLiteral("edited"), name, edited, flags);
+        expect(edited != orig && !origS.isEmpty() && origS == editedS,
+               "the .s built with a marker and key at the limit differs (or mid2agb "
+               "failed, or nothing was saved)");
+        // The control: a raw marker one beat past the limit, past the rule.
+        doc.insertRawEvent(0, textMeta(limit + uint64_t(doc.smf().division), 0x06, "Late"));
+        const QByteArray lateS = compile(QStringLiteral("late"), name, doc.smf().write(), flags);
+        expect(!lateS.isEmpty() && lateS != origS,
+               "a marker a beat past the limit left the .s unchanged");
+        std::printf("markercheck: build limit %s: chunk 0 ends at %llu, limit %llu\n",
+                    qUtf8Printable(label), (unsigned long long)end0, (unsigned long long)limit);
+        if (label == QStringLiteral("mus_cable_car")) {
+            stretchBase = orig;
+            stretchInfo = *song;
+            stretchFlags = flags;
+        }
+    }
+
+    // Chunks with notes that end at different ticks (no vanilla song has
+    // them): the limit is the earliest of their ends, not the latest.
+    // mus_cable_car with its last chunk with notes a bar longer: a marker and
+    // a key at the limit build the stretched file's .s; a beat further
+    // lengthens the shorter tracks.
+    SmfFile smf;
+    if (!check(!stretchBase.isEmpty() && SmfFile::read(stretchBase, &smf, &error),
+               "build limit stretched: mus_cable_car did not read"))
+        return;
+    int last = -1;
+    for (size_t t = 0; t < smf.tracks.size(); t++) {
+        for (const SmfEvent &ev : smf.tracks[t].events)
+            last = ev.isNoteOn() ? int(t) : last;
+    }
+    if (!check(last > 0, "build limit stretched: mus_cable_car has no notes past chunk 0"))
+        return;
+    const uint64_t shortEnd = std::max(smf.tracks[0].endTick, smf.tracks[size_t(last)].endTick);
+    smf.tracks[size_t(last)].endTick += 4 * uint64_t(smf.division);
+    stretchInfo.hasCfg = false;
+    SongDocument doc;
+    if (!check(doc.loadDraft(smf, stretchInfo, &error),
+               "build limit stretched: the stretched song did not load"))
+        return;
+    const QByteArray base = doc.smf().write();
+    const uint64_t limit = doc.markerTickLimit();
+    check(limit == shortEnd, "build limit stretched: the limit is not the earlier end");
+    check(doc.setMarker(limit, QStringLiteral("At the limit")) &&
+              doc.setKey(limit, SongKey{3, true}) && !doc.setMarker(limit + 1, QStringLiteral("P")),
+          "build limit stretched: placing at the limit failed, or past it was not refused");
+    const QString name = QFileInfo(stretchInfo.midPath).fileName();
+    const QByteArray baseS = compile(QStringLiteral("sbase"), name, base, stretchFlags);
+    const QByteArray editedS =
+        compile(QStringLiteral("sedited"), name, doc.smf().write(), stretchFlags);
+    check(!baseS.isEmpty() && baseS == editedS,
+          "build limit stretched: a marker and key at the limit changed the .s");
+    doc.insertRawEvent(0, textMeta(limit + uint64_t(doc.smf().division), 0x06, "Late"));
+    const QByteArray lateS =
+        compile(QStringLiteral("slate"), name, doc.smf().write(), stretchFlags);
+    check(!lateS.isEmpty() && lateS != baseS,
+          "build limit stretched: a marker a beat past the limit left the .s unchanged");
 }
 } // namespace
 
@@ -4206,7 +4583,7 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
     return g_failures == 0;
 }
 
-int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
+int runMarkerCheck(const QString &projectRoot, const QString &songLabel, const QString &mid2agbPath)
 {
     QTemporaryDir settingsDir;
     if (!settingsDir.isValid()) {
@@ -4305,6 +4682,8 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     checkChordStrip(*info, bar);
     checkChordGuide(*info, bar);
     checkFromSelection(*info, bar);
+    checkLimitAndStaleEditor(*info);
+    checkBuildLimit(projectRoot, mid2agbPath);
     {
         MainWindow window;
         window.show();

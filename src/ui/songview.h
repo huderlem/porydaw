@@ -470,12 +470,13 @@ class SongView : public QWidget
     // The markers.add_at_cursor command: beginMarkerEdit at the edit cursor.
     void addMarkerAtEditCursor();
     // M13, the markers.add_from_selection command and the note menu's "Add
-    // Marker from Selection": beginMarkerEdit at the earliest selected note's
-    // start (exactly, clamped to the song end), prefilled with the chord the
-    // selected notes spell (chord::detectChord, spelled in the key in force
-    // there), else empty. On a track whose voice there is unpitched (see
-    // trackPitchedAt) nothing is detected. A marker already at that tick
-    // opens for rename. False with no selection or a song not editable.
+    // marker from selection…": beginMarkerEdit at the earliest selected
+    // note's start (exactly), prefilled with the chord the selected notes
+    // spell (chord::detectChord, spelled in the key in force there), else
+    // empty. On a track whose voice there is unpitched (see trackPitchedAt)
+    // nothing is detected. A marker already at that tick opens for rename;
+    // with none there, a start past markerTickLimit is refused with a status
+    // message. False with no selection, a refusal or a song not editable.
     bool addMarkerFromSelection();
     // The chord the selected notes spell, as addMarkerFromSelection
     // prefills it ("" for none), and the tick it would use.

@@ -66,6 +66,8 @@ SpelledNote fallbackSpelling(int pc, int sf)
     return sf > 0 ? kSharps[i] : sf < 0 ? kFlats[i] : kNeutral[i];
 }
 
+} // namespace
+
 bool readNote(QStringView text, qsizetype *pos, SpelledNote *out)
 {
     static const char kLetters[] = "CDEFGAB";
@@ -87,6 +89,8 @@ bool readNote(QStringView text, qsizetype *pos, SpelledNote *out)
     *pos = i;
     return true;
 }
+
+namespace {
 
 // Splits a trailing "/" + note name (to the end) off text. False when the
 // text has a "/" bass that is not a whole note name (a numeral bass, or

@@ -140,8 +140,8 @@ class SongApi : public ApiObject
     // key in force at tick, or null.
     Q_INVOKABLE QVariantList keys() const;
     Q_INVOKABLE QVariant keyAt(double tick) const;
-    // The last tick a marker or key may sit at (chunk 0's end): past it
-    // one would lengthen the built song.
+    // The last tick a new marker or key may go at (SongDocument::
+    // markerTickLimit): past it one would lengthen the built song.
     Q_INVOKABLE double markerTickLimit() const;
     // [{index, name, channel, muted, soloed, voice}] for every engine track.
     Q_INVOKABLE QVariantList tracks() const;
@@ -233,9 +233,10 @@ class EditApi : public ApiObject
     Q_INVOKABLE void deleteTimeSig(double tick);
 
     // Markers and keys (docs/markers/PLAN.md M14-M15). setMarker adds or
-    // renames (the marker text rules and the song end throw); moveMarker
+    // renames (the marker text rules and markerTickLimit throw); moveMarker
     // throws when no marker is at from, another one is at to, or to is past
-    // the song end; deleteMarker / deleteKey return whether one was there.
+    // what the build allows (SongDocument::moveMarker); deleteMarker /
+    // deleteKey return whether one was there.
     // setKey takes {sharps, minor} (a song.keys() entry too) or {name}
     // ("A minor", "Bb major", "F#m"); → whether anything changed.
     Q_INVOKABLE bool setMarker(double tick, const QString &text);

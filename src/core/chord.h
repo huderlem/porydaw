@@ -104,6 +104,11 @@ struct Chord {
     std::vector<int> pitchClasses() const;
 };
 
+// Reads a note name at *pos: an upper-case letter A-G and an optional "#"
+// or "b". On success fills out and moves *pos past it; else false and *pos
+// is untouched.
+bool readNote(QStringView text, qsizetype *pos, SpelledNote *out);
+
 // A literal chord symbol (the whole trimmed text), or nullopt.
 std::optional<Chord> parseChord(const QString &text);
 // A Roman numeral chord resolved in key, or nullopt.

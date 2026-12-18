@@ -470,14 +470,16 @@ class SongDocument : public QObject
     // (M2: one per tick); unchanged text pushes nothing. moveMarker
     // relocates every marker at fromTick and refuses a tick another marker
     // holds; deleteMarker removes every marker at the tick.
-    // Markers never sit past their chunk's end-of-track: an insert there
-    // grows the chunk's end, and mid2agb ends every track at the later of
-    // its own end and the seq chunk's (MergeEvents), so the built song would
-    // get a longer final wait — a marker must never change the build.
-    // markerTickLimit is chunk 0's end (where setMarker writes); setMarker
-    // refuses to add a marker above it (renaming one already there is
-    // fine: it grows nothing), moveMarker ticks above a moved marker's own
-    // chunk end.
+    // A marker must never change the build. An event past a chunk's
+    // end-of-track grows that end, and mid2agb ends each output track (one
+    // per chunk and channel with a sounding note) at the later of its own
+    // chunk's end and the seq chunk's (MergeEvents). So chunk 0, where
+    // setMarker writes, may grow up to markerTickLimit: the earliest such
+    // output end over the chunks that produce a track (chunk 0's own end
+    // when none does or chunk 0 does). setMarker refuses to add a marker
+    // above it (renaming one already there is fine: it grows nothing);
+    // moveMarker refuses ticks above the later of the moved marker's own
+    // chunk end and markerTickLimit.
     static constexpr int kMarkerTextMax = 64;
     uint64_t markerTickLimit() const;
     static MarkerTextError markerTextError(const QString &text);
@@ -523,8 +525,8 @@ class SongDocument : public QObject
     // reads tempo/timesig/loop from), which only has its channel events
     // stripped; a winning loop marker, time signatures, song markers and
     // song keys inside a removed chunk are moved to chunk 0 so they survive
-    // (markers and keys past chunk 0's end land on it, or are dropped when
-    // one of their kind is already there).
+    // (markers and keys past the post-delete markerTickLimit land on it, or
+    // are dropped when one of their kind is already there).
     void deleteTrack(int engineTrack);
     // Fold one track into another, one undo entry: the source's channel
     // events on its OWN channel (duplicateTrack's rule) land in the

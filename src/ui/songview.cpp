@@ -543,7 +543,7 @@ class NoteContextMenu final : public ui::ContextMenu
         m_deleteAction = addAction(SongView::tr("Delete"));
         addSeparator();
         // M13: a marker named after the chord the selection spells.
-        m_addMarkerAction = addAction(SongView::tr("Add Marker from Selection"));
+        m_addMarkerAction = addAction(SongView::tr("Add marker from selection…"));
         m_addMarkerAction->setObjectName(QStringLiteral("addMarkerFromSelection"));
     }
 
@@ -8709,6 +8709,13 @@ void drawNoteGlyph(QPainter &p, const QRectF &rect, const QColor &ink)
     p.restore();
 }
 
+// A band's label with its derived numeral or chord after it (M17, M19):
+// "Am · i", "IV · F"; the label alone when there is none.
+QString labelWithDerived(const QString &label, const QString &derived)
+{
+    return derived.isEmpty() ? label : label + QStringLiteral(" \u00B7 ") + derived;
+}
+
 } // namespace
 
 // The song's markers (docs/markers/PLAN.md M4, M5) as labelled regions in a
@@ -8941,9 +8948,7 @@ class MarkerStrip : public TimelineSurface
             }
             if (!shown.isEmpty() && right - left >= firstLetter) {
                 // The derived suffix goes before the label is elided.
-                const QString full = laid.derived.isEmpty()
-                                         ? shown
-                                         : shown + QStringLiteral(" \u00B7 ") + laid.derived;
+                const QString full = labelWithDerived(shown, laid.derived);
                 QString text;
                 if (fm.horizontalAdvance(full) <= right - left)
                     text = full;
@@ -8984,6 +8989,7 @@ class MarkerStrip : public TimelineSurface
             return;
         }
         m_editTick = tick;
+        m_editMarkerText = m_editNew ? QString() : existing.text;
         m_focusTick = tick;
         m_hasFocusMarker = !m_editNew;
         m_editor->setFont(labelFont());
@@ -9021,6 +9027,17 @@ class MarkerStrip : public TimelineSurface
     void markersChanged()
     {
         m_markersVersion++;
+        // An open editor names a marker that an edit under it (an Undo
+        // picked from the menu, a script) moved, removed, renamed, or for a
+        // new one, added at its tick: committing would write against what
+        // is no longer there, so it closes writing nothing.
+        if (editing()) {
+            const SongDocument *doc = m_sv->document();
+            DocMarker now;
+            const bool there = doc && doc->findMarker(m_editTick, &now);
+            if (m_editNew ? there : !there || now.text != m_editMarkerText)
+                finishEdit(false, m_editor->hasFocus(), false);
+        }
         if (m_hasFocusMarker && !markerAt(m_focusTick))
             m_hasFocusMarker = false;
         if (m_clickArmed && !markerAt(m_clickTick))
@@ -9567,9 +9584,7 @@ class MarkerStrip : public TimelineSurface
     QString chordToolTip(const MarkerBand &b) const
     {
         QStringList lines;
-        const QString full =
-            b.derived.isEmpty() ? b.text : b.text + QStringLiteral(" \u00B7 ") + b.derived;
-        if (b.label != full)
+        if (b.label != labelWithDerived(b.text, b.derived))
             lines << b.text;
         const chord::Chord &c = *b.chord;
         if (c.noChord) {
@@ -9658,10 +9673,11 @@ class MarkerStrip : public TimelineSurface
     SongView *m_sv;
     QLineEdit *m_editor = nullptr;
     bool m_finishing = false;
-    bool m_editNew = false;  // the editor names a marker not yet in the song
-    uint64_t m_editTick = 0; // where the editor's marker is (or will be)
-    QString m_editOriginal;  // the editor's text as opened
-    QString m_editPrefill;   // the offered text (M13), empty for none
+    bool m_editNew = false;   // the editor names a marker not yet in the song
+    uint64_t m_editTick = 0;  // where the editor's marker is (or will be)
+    QString m_editOriginal;   // the editor's text as opened
+    QString m_editMarkerText; // the edited marker's text as opened ("" when new)
+    QString m_editPrefill;    // the offered text (M13), empty for none
     bool m_hasFocusMarker = false;
     uint64_t m_focusTick = 0; // the marker F2/Delete act on (with m_hasFocusMarker)
     bool m_dragging = false;  // left press on an edge: a move, committed on release
@@ -11199,8 +11215,6 @@ QString SongView::selectionChordName(uint64_t *tickOut) const
         tick = std::min(tick, note.tick);
         keys.push_back(note.key);
     }
-    if (m_document)
-        tick = std::min(tick, m_document->markerTickLimit());
     if (tickOut)
         *tickOut = tick;
     if (!trackPitchedAt(m_selectedTrack, tick))
@@ -11219,6 +11233,12 @@ bool SongView::addMarkerFromSelection()
         return false;
     }
     const QString name = selectionChordName(&tick);
+    // Past markerTickLimit a new marker would lengthen the built song; the
+    // selection's start is where it goes, never anywhere else.
+    if (tick > m_document->markerTickLimit() && !m_document->findMarker(tick, nullptr)) {
+        announce(tr("Markers can't go past the end of the song."));
+        return false;
+    }
     return beginMarkerEdit(tick, name);
 }
 

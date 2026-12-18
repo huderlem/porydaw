@@ -129,7 +129,7 @@ run vkeycheck        base --vkeycheck SCRATCH mus_abandoned_ship
 run reccheck         base --reccheck SCRATCH mus_abandoned_ship
 run cpucheck         base --cpucheck SCRATCH mus_abandoned_ship
 run cpuprofilecheck  base --cpuprofilecheck SCRATCH mus_abandoned_ship
-run markercheck     base --markercheck SCRATCH mus_abandoned_ship
+run markercheck     base --markercheck SCRATCH mus_abandoned_ship ${mid2agb_args[@]+"${mid2agb_args[@]}"}
 run loopcheck        -    --loopcheck
 run chordcheck       -    --chordcheck
 run ignorecheck      -    --ignorecheck SCRATCH
