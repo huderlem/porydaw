@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added markers for labelling parts of a song, like "Verse" or "Am7". They're shown in a new row under the timeline ruler.
    - Double-click the row to add a marker (or press `Shift+M` to add one at the edit cursor). Double-click a marker's name to rename it, drag its edge to move it, and right-click it for more options.
    - Markers are saved in the `.mid` file as standard MIDI markers, so markers from other music programs show up too.
+   - Click a marker to jump the edit cursor to it. The marker you're in is underlined, during playback too.
+   - `Ctrl`+double-click a marker to select its whole region.
+   - Step between markers with *Go to Previous Marker* and *Go to Next Marker*. They have no keys by default; set them in `Settings -> Keyboard Shortcuts`.
    - Hide the row with `View -> Markers`.
 
 ## [1.4.0] - 2026-10-31

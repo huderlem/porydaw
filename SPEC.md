@@ -555,7 +555,7 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   peak); right-click hides it. Hidden, nothing is rendered. Songs over 10 minutes are
   skipped. Plugins read it through `porydaw.audio.cpuProfile()`.
 - **Marker strip** (View → Markers, shown by default, app-wide and persisted;
-  docs/markers/PLAN.md M1–M5): a row directly under the time ruler (above the CPU
+  docs/markers/PLAN.md M1–M7): a row directly under the time ruler (above the CPU
   profile strip), part of the header like it — the playhead and its triangle start
   below it. A marker is a standard MIDI Marker meta (0x06) — no sidecar data, so
   markers from other DAWs show up as is — read from any chunk and written to the
@@ -588,7 +588,30 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   and any other key on a focused marker goes to the roll too): F2 renames, the
   Delete binding deletes. `markers.add_at_cursor`
   (default `Shift+M`, dispatched from the focused roll/lanes/strip like M/S) opens
-  the editor at the edit cursor, showing the strip if hidden. Every edit is one undo
+  the editor at the edit cursor, showing the strip if hidden. Navigation (M6): a
+  click on a band (press and release within the drag distance; an edge click too,
+  a drag never) puts the edit cursor at the region start, seeking playback when it
+  runs, without scrolling (`SongView::markerRegionClicked`, the one place a band
+  click acts). A double-click's first click is such a click, so a rename or an add
+  leaves the cursor at the start of the clicked region. Ctrl+double-click on a band
+  selects its region (also on a locked song; never renames or adds).
+  `markers.previous` / `markers.next` (Markers category, no default keys:
+  Ctrl+Left/Right are the roll's Nudge in the same context) move the edit cursor
+  to the nearest marker before / after `SongView::markerPositionTick()` (the
+  edit cursor while stopped or paused; the playhead while playing, counted as on a
+  tick once it reaches the sample that tick maps to, since the truncated playhead
+  tick can sit a hair under a marker a seek just landed on; previous from inside a region lands on its
+  start first; while playing, within a beat past a marker counts as on it, except
+  the first marker, which restarts; no wrap; nothing that way says so in the
+  status bar), scrolling it into view while stopped (playing, the view follows the
+  playhead as for other seeks). Where am I (M7): `SongView::currentMarker()` is
+  the marker whose region holds `markerPositionTick()` (none before the first marker or
+  past the song end; a marker at the song end holds its own tick), and its band
+  carries a 2-px stripe along its foot (`song_view_marker_current`, the accent).
+  `currentMarkerChanged` fires when it moves to another marker or the marker list
+  (ticks, texts) changes, never for other document edits; the playhead's per-frame
+  update repaints the strip only then (or every frame during a live edge drag while
+  playing, whose stripe follows the dragged layout). Every edit is one undo
   step (`SongDocument::setMarker` / `moveMarker` / `deleteMarker`). Markers ripple
   with the whole-song insert-space and remove-range edits like tempo and time
   signatures (a removed span takes its markers, the one whose region runs past it

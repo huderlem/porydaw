@@ -181,6 +181,12 @@ const Def kDefs[] = {
     // through handleEditKey like M/S, so a text field keeps Shift+M.
     {"markers.add_at_cursor", Context::PianoRoll, QT_TR_NOOP("Markers"),
      QT_TR_NOOP("Add Marker at Edit Cursor"), QKeySequence::UnknownKey, "Shift+M"},
+    // M6: the edit cursor to the previous / next marker. No default: the
+    // natural Ctrl+Left/Right are the roll's Nudge in the same context.
+    {"markers.previous", Context::PianoRoll, QT_TR_NOOP("Markers"),
+     QT_TR_NOOP("Go to Previous Marker"), QKeySequence::UnknownKey, ""},
+    {"markers.next", Context::PianoRoll, QT_TR_NOOP("Markers"), QT_TR_NOOP("Go to Next Marker"),
+     QKeySequence::UnknownKey, ""},
     // Velocity lane: hold the modifier while starting a gesture to write
     // exact velocities on a PSG track instead of the voice's own detents.
     // Captured at the press, so the values a drag lands on cannot change

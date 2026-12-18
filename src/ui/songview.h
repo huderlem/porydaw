@@ -358,6 +358,31 @@ class SongView : public QWidget
     // The strip's "Select region": the time selection over the marker's
     // region [tick, end).
     void selectMarkerRegion(uint64_t tick);
+    // A click on the marker at tick's band (docs/markers/PLAN.md M6): the
+    // edit cursor goes to the region start (seeking playback when it runs,
+    // like a ruler click). The view does not scroll: the click points at
+    // something already on screen. The one place a band click acts, for
+    // later per-click behaviour to hang off.
+    void markerRegionClicked(uint64_t tick);
+    // The markers.previous / markers.next commands (M6): the edit cursor to
+    // the nearest marker before / after markerPositionTick(), scrolled into view
+    // while stopped. Previous from inside a region lands on its start first
+    // (while playing, within a beat of a marker counts as on it, so
+    // repeated presses step back, except past the first marker); no wrap.
+    // False (and a status message) when there is no marker that way.
+    bool goToPreviousMarker();
+    bool goToNextMarker();
+    // M7: the marker whose region holds markerPositionTick() (the playhead
+    // while playing, the edit cursor otherwise), or null: before the first marker,
+    // past the song end, no markers. Points into markers(); valid until
+    // currentMarkerChanged or the next marker refresh. The strip highlights
+    // its band.
+    const DocMarker *currentMarker() const;
+    // The tick markers treat as "now": the edit cursor while stopped; while
+    // playing the playhead, counted as on a tick once it reaches the sample
+    // that tick maps to (the truncated playheadTick can sit a hair under a
+    // marker a seek just landed on).
+    uint64_t markerPositionTick() const;
 
     // Raw MIDI event list: an alternative to the piano roll in the same
     // screen space (the ruler, headers, and automation lanes stay). Per-song
@@ -1060,6 +1085,11 @@ class SongView : public QWidget
     // asking to show it; the main window mirrors it into the View-menu
     // checkbox (which then calls setMarkersVisible on every tab).
     void markersVisibilityRequested(bool visible);
+    // currentMarker() changed: another region became current (the playhead
+    // or edit cursor crossed a marker), the current marker was renamed, or
+    // a marker was added, moved, renamed or removed. A document edit that
+    // leaves the markers alone emits nothing.
+    void currentMarkerChanged();
     // Jump-from-context voice navigation: the main window raises the
     // voicegroup dock and selects this slot.
     void revealVoiceRequested(int program);
@@ -1113,6 +1143,12 @@ class SongView : public QWidget
     void rebuildAfterSongChange();
     // Re-reads the document's markers into m_markers (cleared without one).
     void refreshMarkers();
+    // Recomputes currentMarker() from markerPositionTick(); when its tick
+    // changed (or when force: the marker list changed) repaints the
+    // strip and emits currentMarkerChanged. Cheap when nothing changed, so
+    // the playhead tick can call it every frame (during a live edge drag
+    // while playing it repaints the strip each frame).
+    void updateCurrentMarker(bool force = false);
     // Adds the empty lanes (and the take's lanes) the model lacks; true
     // when it added one.
     bool mergeEmptyLanes();
@@ -1142,6 +1178,7 @@ class SongView : public QWidget
     RecordingPreview m_recordingPreview;
     MidiControls m_midiControls;
     double m_playheadTick = 0.0;
+    uint64_t m_playheadSample = 0; // as last given to setPlayheadSample
     uint64_t m_editCursorTick = 0;
     bool m_playing = false;
     uint32_t m_muteMask = 0;
@@ -1188,6 +1225,10 @@ class SongView : public QWidget
     songview::CpuProfileStrip *m_cpuStrip = nullptr;
     songview::MarkerStrip *m_markerStrip = nullptr;
     std::vector<DocMarker> m_markers; // the document's, refreshed with the timeline
+    int m_currentMarker = -1;         // index into m_markers (M7), -1 for none
+    // The current marker's tick as last announced, -1 for none
+    // (currentMarkerChanged fires when it moves, not when only the index does).
+    int64_t m_currentMarkerTick = -1;
     std::shared_ptr<const CpuProfile> m_cpuProfile;
     bool m_cpuProfiling = false;
     int32_t m_cpuBudgetCycles = cpubudget::kDefault;

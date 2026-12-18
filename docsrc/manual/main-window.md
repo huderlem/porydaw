@@ -53,7 +53,18 @@ which part of the song you're looking at.
 - **Move:** drag a marker's left edge. Hold `Alt` to place it between grid lines.
 - **Delete:** click a marker and press `Delete`, or right-click it.
 - **Right-click** a marker for Rename, Delete and *Select region*, which selects the
-  marker's whole region as a time selection.
+  marker's whole region as a time selection. `Ctrl`+double-click a marker does the
+  same.
+
+Click a marker to put the edit cursor at the start of its region; during playback
+this jumps playback there. The marker you're in (where the playhead is while
+playing, or the edit cursor while stopped) is underlined in the row, so you can
+always tell which part you're hearing.
+
+To step from marker to marker with the keyboard, give *Go to Previous Marker* and
+*Go to Next Marker* a shortcut in `Edit -> Settings -> Keyboard Shortcuts` (under
+Markers). Previous jumps to the start of the region you're in first, like the
+previous button on a CD player.
 
 Markers can't go past the end of the song: dragging one there stops at the end,
 and double-clicking past the end does nothing.

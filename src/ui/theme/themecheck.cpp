@@ -356,9 +356,14 @@ void checkDerivedThemes(Reporter &reporter)
         const auto band = theme.color(themes::Role::song_view_marker_band);
         const auto edge = theme.color(themes::Role::song_view_marker_edge);
         const auto text = theme.color(themes::Role::song_view_primary_text);
+        // The current band's stripe (M7) stands off the band and the chrome
+        // (on the light presets its amber hue carries more than luminance).
+        const auto current = theme.color(themes::Role::song_view_marker_current);
         reporter.check(themes::contrastRatio(band, chrome) >= 1.08 &&
                            themes::contrastRatio(edge, band) >= 1.5 &&
-                           themes::contrastRatio(text, band) >= 4.5,
+                           themes::contrastRatio(text, band) >= 4.5 &&
+                           themes::contrastRatio(current, band) >= 1.1 &&
+                           themes::contrastRatio(current, chrome) >= 1.1,
                        what);
     };
     markerLegible(themes::vanilla(), "a Vanilla marker band is lost or unreadable");

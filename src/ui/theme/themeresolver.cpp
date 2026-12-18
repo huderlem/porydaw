@@ -619,6 +619,8 @@ Theme derive(const QColor &primary, const QColor &accent)
     theme.color(Role::song_view_marker_band) =
         shiftOklabLightness(chromeBackground, direction * 0.06);
     theme.color(Role::song_view_marker_edge) = disabledText;
+    // The current band's stripe (M7) in the accent: "you are here".
+    theme.color(Role::song_view_marker_current) = accent;
     theme.color(Role::song_view_add_automation_lane_action) = disabledText;
 
     // The Sample Editor waveform is a one-pixel trace on the item surface, so

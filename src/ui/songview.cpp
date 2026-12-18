@@ -8596,6 +8596,17 @@ class CpuProfileStrip : public TimelineSurface
 
 // ---------------------------------------------------------------- MarkerStrip
 
+namespace {
+
+// docs/markers/PLAN.md M7: whether the region [tick, end) holds `at`. A
+// zero-width region (a marker at the song end) holds its own tick.
+bool markerRegionHolds(uint64_t tick, uint64_t end, uint64_t at)
+{
+    return at >= tick && (at < end || at == tick);
+}
+
+} // namespace
+
 // The song's markers (docs/markers/PLAN.md M4, M5) as labelled regions in a
 // row directly under the ruler: each marker's band runs from its tick to the
 // next marker's (the last one to the song end) with its label elided to
@@ -8610,6 +8621,12 @@ class CpuProfileStrip : public TimelineSurface
 // the roll's Delete binding deletes it, other keys reach the roll's editor
 // commands. Every write goes through SongView::commitMarkerText or the
 // document's marker edits — one undo step each.
+//
+// Navigation (M6, M7): a click on a band (press and release without a drag)
+// is SongView::markerRegionClicked — the edit cursor to the region start. A
+// double-click's first click is such a click, so renaming or adding leaves
+// the cursor at the start of the region clicked; Ctrl+double-click selects
+// the region. The band SongView::currentMarker names carries a stripe.
 class MarkerStrip : public TimelineSurface
 {
   public:
@@ -8764,6 +8781,7 @@ class MarkerStrip : public TimelineSurface
     {
         cancelEdit();
         m_dragging = false;
+        m_clickArmed = false;
         m_hasFocusMarker = false;
         invalidateContent();
     }
@@ -8775,6 +8793,8 @@ class MarkerStrip : public TimelineSurface
         m_markersVersion++;
         if (m_hasFocusMarker && !markerAt(m_focusTick))
             m_hasFocusMarker = false;
+        if (m_clickArmed && !markerAt(m_clickTick))
+            m_clickArmed = false; // the band pressed is gone (an undo mid-press)
         invalidateContent();
     }
 
@@ -8819,6 +8839,13 @@ class MarkerStrip : public TimelineSurface
             if (band.x1 > band.x0)
                 p.fillRect(QRectF(band.x0, 0, band.x1 - band.x0, bandBottom), bandFill);
         }
+        // The current band (M7): a stripe along its foot. From the layout,
+        // so a dragged marker's live region is the one judged.
+        if (const MarkerBand *current = currentBand(layout); current && current->x1 > current->x0) {
+            const qreal stripe = 2 * px;
+            p.fillRect(QRectF(current->x0, bandBottom - stripe, current->x1 - current->x0, stripe),
+                       themes::color(themes::Role::song_view_marker_current));
+        }
         drawOverlays(p, m_sv, area, kGutterW, false, false);
 
         const QColor edge = themes::color(themes::Role::song_view_marker_edge);
@@ -8853,22 +8880,25 @@ class MarkerStrip : public TimelineSurface
 
     void mousePressEvent(QMouseEvent *event) override
     {
+        m_clickArmed = false;
         if (event->button() != Qt::LeftButton || !m_sv->timeline() ||
             event->position().x() < kGutterW)
             return;
         const std::vector<MarkerBand> layout = bands();
         const int edge = hitEdge(layout, event->position());
+        m_pressPos = event->position();
         if (edge >= 0 && editable()) {
             m_dragging = true;
             m_dragStarted = false;
             m_dragFrom = layout[size_t(edge)].tick;
             m_dragTick = m_dragFrom;
-            m_pressPos = event->position();
+            armClick(m_dragFrom);
             focusMarker(m_dragFrom);
             return;
         }
         const int band = edge >= 0 ? edge : bandAt(layout, event->position());
         if (band >= 0) {
+            armClick(layout[size_t(band)].tick);
             focusMarker(layout[size_t(band)].tick);
         } else {
             if (m_hasFocusMarker) {
@@ -8881,6 +8911,11 @@ class MarkerStrip : public TimelineSurface
 
     void mouseMoveEvent(QMouseEvent *event) override
     {
+        // Past the drag distance a press is no longer a click.
+        if (m_clickArmed &&
+            (event->position().toPoint() - m_pressPos.toPoint()).manhattanLength() >=
+                QApplication::startDragDistance())
+            m_clickArmed = false;
         if (m_dragging) {
             if (!m_dragStarted &&
                 (event->position().toPoint() - m_pressPos.toPoint()).manhattanLength() <
@@ -8914,7 +8949,15 @@ class MarkerStrip : public TimelineSurface
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() != Qt::LeftButton || !m_dragging)
+        if (event->button() != Qt::LeftButton)
+            return;
+        if (std::exchange(m_clickArmed, false) && m_sv->timeline()) {
+            m_dragging = false;
+            m_sv->markerRegionClicked(m_clickTick);
+            invalidateContent();
+            return;
+        }
+        if (!m_dragging)
             return;
         m_dragging = false;
         const uint64_t from = m_dragFrom;
@@ -8929,11 +8972,25 @@ class MarkerStrip : public TimelineSurface
 
     void mouseDoubleClickEvent(QMouseEvent *event) override
     {
-        // The first press armed a drag; the editor takes over.
+        // The first press armed a drag; the editor takes over. Its click
+        // already placed the cursor; the second release is no click.
         m_dragging = false;
-        if (event->button() != Qt::LeftButton || !editable() || event->position().x() < kGutterW)
+        m_clickArmed = false;
+        if (event->button() != Qt::LeftButton || !m_sv->timeline() ||
+            event->position().x() < kGutterW)
             return;
         const std::vector<MarkerBand> layout = bands();
+        if (event->modifiers() & Qt::ControlModifier) {
+            // Ctrl+double-click: Select region (also on a locked song).
+            int band = hitEdge(layout, event->position());
+            if (band < 0)
+                band = bandAt(layout, event->position());
+            if (band >= 0)
+                m_sv->selectMarkerRegion(layout[size_t(band)].tick);
+            return;
+        }
+        if (!editable())
+            return;
         int hit = hitEdge(layout, event->position());
         if (hit < 0) {
             for (size_t i = 0; i < layout.size(); i++) {
@@ -8955,6 +9012,7 @@ class MarkerStrip : public TimelineSurface
         // A right-click with the left button still down is a drag cancel.
         if (QApplication::mouseButtons() & Qt::LeftButton) {
             m_dragging = false;
+            m_clickArmed = false;
             invalidateContent();
             return;
         }
@@ -9091,6 +9149,27 @@ class MarkerStrip : public TimelineSurface
     }
 
   private:
+    // A press on the marker at tick's band: a click if it is released
+    // before moving the drag distance.
+    void armClick(uint64_t tick)
+    {
+        m_clickArmed = true;
+        m_clickTick = tick;
+    }
+
+    // The band the current marker (M7) names in this layout: its region
+    // holds the view's display tick. Null for none.
+    const MarkerBand *currentBand(const std::vector<MarkerBand> &layout) const
+    {
+        const uint64_t at = m_sv->markerPositionTick();
+        for (size_t i = layout.size(); i-- > 0;) {
+            if (layout[i].tick <= at)
+                return markerRegionHolds(layout[i].tick, layout[i].endTick, at) ? &layout[i]
+                                                                                : nullptr;
+        }
+        return nullptr;
+    }
+
     bool markerAt(uint64_t tick) const
     {
         for (const DocMarker &marker : m_sv->markers()) {
@@ -9217,6 +9296,8 @@ class MarkerStrip : public TimelineSurface
     uint64_t m_focusTick = 0; // the marker F2/Delete act on (with m_hasFocusMarker)
     bool m_dragging = false;  // left press on an edge: a move, committed on release
     bool m_dragStarted = false;
+    bool m_clickArmed = false; // left press on a band, not yet a drag (armClick)
+    uint64_t m_clickTick = 0;  // that band's marker
     uint64_t m_dragFrom = 0;
     uint64_t m_dragTick = 0;
     QPointF m_pressPos;
@@ -10103,6 +10184,7 @@ void SongView::setSong(const MidiTimeline *timeline, const LoadedVoiceGroup *voi
     emit muteMaskChanged(0);
     emit soloMaskChanged(0);
     m_playheadTick = 0.0;
+    m_playheadSample = 0;
     m_editCursorTick = 0;
     m_playing = false;
     // Fresh songs open at the camera's home position, pre-roll pad showing.
@@ -10270,8 +10352,134 @@ void SongView::setVelocityLaneVisible(bool visible)
 
 void SongView::refreshMarkers()
 {
-    m_markers = m_document ? m_document->markers() : std::vector<DocMarker>();
+    std::vector<DocMarker> markers = m_document ? m_document->markers() : std::vector<DocMarker>();
+    // Every document edit lands here (updateSong); only a change to what a
+    // marker says or where it is counts as the list changing (a note edit
+    // shifts the events' indices, nothing more).
+    const bool listChanged =
+        !std::equal(markers.begin(), markers.end(), m_markers.begin(), m_markers.end(),
+                    [](const DocMarker &a, const DocMarker &b) {
+                        return a.tick == b.tick && a.text == b.text;
+                    });
+    m_markers = std::move(markers);
     m_markerStrip->markersChanged();
+    updateCurrentMarker(/*force=*/listChanged);
+}
+
+uint64_t SongView::markerPositionTick() const
+{
+    if (!m_playing || !m_timeline)
+        return m_editCursorTick;
+    // tickForSample(sampleForTick(T)) often lands a hair under T, and a
+    // seek onto a marker lands exactly on sampleForTick(T): a playhead on
+    // (or past) the sample a tick maps to is at that tick.
+    uint64_t tick = uint64_t(std::max(0.0, m_playheadTick));
+    for (int guard = 0; guard < 4 && m_timeline->sampleForTick(tick + 1) <= m_playheadSample;
+         guard++)
+        tick++;
+    return tick;
+}
+
+const DocMarker *SongView::currentMarker() const
+{
+    return m_currentMarker >= 0 && size_t(m_currentMarker) < m_markers.size()
+               ? &m_markers[size_t(m_currentMarker)]
+               : nullptr;
+}
+
+void SongView::updateCurrentMarker(bool force)
+{
+    int current = -1;
+    if (m_timeline && !m_markers.empty()) {
+        const uint64_t at = markerPositionTick();
+        // The last marker at or before the tick, if its region still holds
+        // it (the last region ends at the song end).
+        const auto after =
+            std::upper_bound(m_markers.begin(), m_markers.end(), at,
+                             [](uint64_t t, const DocMarker &marker) { return t < marker.tick; });
+        if (after != m_markers.begin()) {
+            const size_t i = size_t(after - m_markers.begin()) - 1;
+            const uint64_t end = after != m_markers.end()
+                                     ? after->tick
+                                     : std::max(markerSongEndTick(), m_markers[i].tick);
+            if (songview::markerRegionHolds(m_markers[i].tick, end, at))
+                current = int(i);
+        }
+    }
+    m_currentMarker = current; // the index may move with the same marker
+    // Identity is the tick: a rename or any other marker edit is a list
+    // change, which forces.
+    const int64_t tick = current >= 0 ? int64_t(m_markers[size_t(current)].tick) : -1;
+    if (tick == m_currentMarkerTick && !force) {
+        // A live edge drag paints the current band from the dragged layout,
+        // which the committed markers above don't see: keep it fresh.
+        if (m_playing && m_markerStrip->gestureActive())
+            m_markerStrip->invalidateContent();
+        return;
+    }
+    m_currentMarkerTick = tick;
+    // Only the strip shows it; the rest of the view repaints on its own
+    // schedule (a playhead frame that crosses no marker repaints nothing).
+    m_markerStrip->invalidateContent();
+    emit currentMarkerChanged();
+}
+
+void SongView::markerRegionClicked(uint64_t tick)
+{
+    if (!m_timeline)
+        return;
+    commitEditCursor(tick);
+}
+
+bool SongView::goToPreviousMarker()
+{
+    if (!m_timeline)
+        return false;
+    const uint64_t from = markerPositionTick();
+    // While playing the playhead has moved on from a marker a press just
+    // landed on: within a beat of it, step back past it (a CD player's
+    // "previous" from the first moments of a track).
+    // The first marker has nothing before it: its own start again.
+    const uint64_t grace = m_playing ? songTicksPerBeat() : 0;
+    const DocMarker *target = nullptr;
+    for (size_t i = m_markers.size(); i-- > 0;) {
+        const uint64_t tick = m_markers[i].tick;
+        if (tick < from && (!target || from - tick > grace)) {
+            target = &m_markers[i];
+            if (from - tick > grace)
+                break;
+        }
+    }
+    if (target) {
+        const uint64_t tick = target->tick;
+        commitEditCursor(tick);
+        if (!m_playing)
+            ensureTickVisible(tick);
+        return true;
+    }
+    announce(m_markers.empty() ? tr("This song has no markers.")
+                               : tr("No marker before this point."));
+    return false;
+}
+
+bool SongView::goToNextMarker()
+{
+    if (!m_timeline)
+        return false;
+    const uint64_t from = markerPositionTick();
+    for (const DocMarker &marker : m_markers) {
+        if (marker.tick > from) {
+            commitEditCursor(marker.tick);
+            // Playing, the view follows the playhead (or stays put by
+            // choice), as for the transport's own seeks.
+            if (!m_playing)
+                ensureTickVisible(marker.tick);
+            return true;
+        }
+    }
+    announce(m_markers.empty() ? tr("This song has no markers.")
+                               : tr("No marker after this point."));
+    return false;
 }
 
 bool SongView::markersVisible() const
@@ -10695,6 +10903,7 @@ void SongView::applyViewState(const ViewState &state)
     setVScroll(state.scrollY);
     setEventListVisible(state.eventList);
     refreshTimelineViews();
+    updateCurrentMarker(); // the restored edit cursor
 }
 
 void SongView::setVoicegroup(const LoadedVoiceGroup *voicegroup)
@@ -11942,6 +12151,17 @@ bool SongView::handleEditKey(QKeyEvent *event, keymap::Context surface)
         event->accept();
         return true;
     }
+    // A held key steps on through the markers.
+    if (keys.matches(event, QStringLiteral("markers.previous"))) {
+        goToPreviousMarker();
+        event->accept();
+        return true;
+    }
+    if (keys.matches(event, QStringLiteral("markers.next"))) {
+        goToNextMarker();
+        event->accept();
+        return true;
+    }
     if (keys.matches(event, QStringLiteral("transport.metronome"))) {
         if (!event->isAutoRepeat())
             emit metronomeRequested();
@@ -12077,6 +12297,7 @@ void SongView::setPlayheadSample(uint64_t samplePos, bool playing)
     if (!m_timeline)
         return;
     m_playheadTick = m_timeline->tickForSample(samplePos);
+    m_playheadSample = samplePos;
     m_playing = playing;
     // Follow the playhead — unless following is switched off (transport
     // bar), and never while the user is mid-gesture (panning, dragging notes
@@ -12091,6 +12312,7 @@ void SongView::setPlayheadSample(uint64_t samplePos, bool playing)
     m_events->setPlayheadTick(m_playheadTick, playing);
     m_headers->syncVoices();
     syncPlayheadOverlay();
+    updateCurrentMarker(); // repaints the strip only when a marker is crossed
 }
 
 bool SongView::userGestureActive() const
@@ -12115,6 +12337,7 @@ void SongView::setEditCursorTick(uint64_t tick)
     m_editCursorTick = tick;
     m_headers->syncVoices();
     refreshTimelineViews();
+    updateCurrentMarker();
 }
 
 void SongView::commitEditCursor(uint64_t tick)

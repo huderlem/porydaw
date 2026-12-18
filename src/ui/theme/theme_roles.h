@@ -203,6 +203,9 @@ enum class Role {
     // band on the timeline chrome, and the edge that starts it.
     song_view_marker_band,
     song_view_marker_edge,
+    // The stripe along the bottom of the band holding the playhead
+    // (playing) or the edit cursor (stopped) (docs/markers/PLAN.md M7).
+    song_view_marker_current,
     song_view_add_automation_lane_action,
 
     // Sample Editor waveform trace, painted on the item surface behind it.

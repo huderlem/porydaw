@@ -14,6 +14,8 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTreeWidget>
+#include <QUndoStack>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include "mainwindow.h"
 #include "project/decompproject.h"
 #include "songsession.h"
+#include "ui/keyboardshortcutspage.h"
 #include "ui/keymap.h"
 #include "ui/layout.h"
 #include "ui/songview.h"
@@ -70,6 +73,29 @@
 // bands, Escape, a cancelled add, and other keys go to the roll); an open
 // editor follows a zoom; a song or document swap under an open editor or a
 // live drag writes nothing.
+//
+// Navigation (step 2, M6-M7), in a second standalone SongView: a click on a
+// band (or an edge, or with a wobble inside the drag distance) puts the edit
+// cursor at the region start and seeks, without scrolling; a drag across a
+// band or an edge drag never moves it; a double-click on a label still
+// renames (its first click placed the cursor); Ctrl+double-click selects the
+// region, never renames, and works on a locked song; previous / next from
+// inside a region, at a marker, before the first and after the last (no
+// wrap, a status message), scrolling into view while stopped, and from the
+// playhead while playing (within a beat past a marker steps back past it,
+// the first marker restarts); the two commands sit under Markers, unbound,
+// listed in Settings → Keyboard Shortcuts, and dispatch from the roll once
+// bound. currentMarker follows the edit cursor while stopped (none before
+// the first marker, past the song end, or without a document; an undo
+// re-reads it) and the playhead while playing; playhead frames inside one
+// region never repaint the strip, crossing a marker does; the current band
+// alone carries the stripe at its foot, which follows the cursor and, while
+// playing, the playhead (also during a live edge drag with the mouse still).
+// A note edit announces no current-marker change, a rename of the current
+// marker exactly one. Playing exactly onto a marker whose tick's sample
+// round trip lands under it (checked; a start tempo is tried until one
+// does) makes it current, next twice advances two markers, a band click
+// lands on and stripes its band.
 //
 // Window: View → Markers is on by default, hides and shows the strip,
 // persists, and the strip's own Hide unchecks it.
@@ -1176,6 +1202,443 @@ void checkStrip(const SongInfo &info, uint64_t bar)
     view.setDocument(nullptr);
 }
 
+// ---------------------------------------------------------- navigation
+
+// docs/markers/PLAN.md step 2 (M6, M7), in its own standalone SongView.
+void checkNavigation(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "the song did not load for navigation"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    std::vector<uint64_t> cursorMoves;
+    QObject::connect(&view, &SongView::editCursorMoved, &view,
+                     [&](uint64_t tick) { cursorMoves.push_back(tick); });
+    int currentChanges = 0;
+    QObject::connect(&view, &SongView::currentMarkerChanged, &view, [&] { currentChanges++; });
+    QStringList status;
+    QObject::connect(&view, &SongView::statusMessage, &view,
+                     [&](const QString &text) { status << text; });
+    view.setGridMinDenom(4);
+    view.setFollowPlayhead(false); // the playback probes must not scroll
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "navigation: the marker strip is missing"))
+        return;
+    QWidget &roll = view.timelineSurfaces().roll.widget;
+    QUndoStack *undo = doc.undoStack();
+    const qreal dpr = strip->devicePixelRatioF();
+    const auto xOf = [&](uint64_t tick) { return view.displayX(double(tick), kGutterW, dpr); };
+    const qreal midY = strip->height() / 2.0;
+    const auto editor = [&] {
+        return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+    };
+    const auto editorOpen = [&] { return editor() && !editor()->isHidden(); };
+    const auto currentTick = [&]() -> int64_t {
+        const DocMarker *m = view.currentMarker();
+        return m ? int64_t(m->tick) : -1;
+    };
+    const std::vector<uint64_t> ticks{0, 2 * bar, 4 * bar, 5 * bar, 6 * bar, 7 * bar};
+    {
+        std::vector<uint64_t> have;
+        for (const DocMarker &marker : view.markers())
+            have.push_back(marker.tick);
+        if (!check(have == ticks, "navigation: the injected markers are not the expected ones"))
+            return;
+    }
+    const qreal inVerseX = xOf(2 * bar) + 0.7 * (xOf(4 * bar) - xOf(2 * bar));
+
+    // M6: a click on a band puts the edit cursor at the region start (and
+    // seeks, through editCursorMoved); the view stays put.
+    {
+        view.commitEditCursor(5 * bar + 7);
+        cursorMoves.clear();
+        const qreal x0 = view.contentX(0.0);
+        click(strip, QPointF(inVerseX, midY));
+        check(view.editCursorTick() == 2 * bar && cursorMoves == std::vector<uint64_t>{2 * bar},
+              "a click on a band did not put the edit cursor at the region start");
+        check(view.contentX(0.0) == x0, "a click on a band scrolled the view");
+        // On an edge, without moving: a click too.
+        view.commitEditCursor(5 * bar + 7);
+        click(strip, QPointF(xOf(4 * bar), midY));
+        check(view.editCursorTick() == 4 * bar,
+              "a click on a band's edge did not place the cursor");
+        // Off the bands (none before the first marker here: the gutter).
+        view.commitEditCursor(5 * bar + 7);
+        click(strip, QPointF(kGutterW / 2.0, midY));
+        check(view.editCursorTick() == 5 * bar + 7, "a click in the gutter moved the edit cursor");
+    }
+
+    // A drag is no click: across a band, or an edge drag (a move).
+    {
+        view.commitEditCursor(5 * bar + 7);
+        drag(strip, QPointF(inVerseX, midY), QPointF(inVerseX + 40, midY));
+        check(view.editCursorTick() == 5 * bar + 7, "a drag across a band moved the edit cursor");
+        const int before = undo->index();
+        drag(strip, QPointF(xOf(2 * bar), midY), QPointF(xOf(2 * bar) + 40, midY));
+        check(undo->index() == before + 1 && view.editCursorTick() == 5 * bar + 7,
+              "an edge drag moved the edit cursor (or did not move the marker)");
+        if (undo->index() == before + 1)
+            undo->undo();
+        // A wobble inside the drag distance is still a click.
+        sendMouse(strip, QEvent::MouseButtonPress, QPointF(inVerseX, midY), Qt::LeftButton);
+        sendMouse(strip, QEvent::MouseMove, QPointF(inVerseX + 1, midY), Qt::LeftButton);
+        sendMouse(strip, QEvent::MouseButtonRelease, QPointF(inVerseX + 1, midY), Qt::LeftButton);
+        check(view.editCursorTick() == 2 * bar,
+              "a click with a 1 px wobble did not place the cursor");
+    }
+
+    // Double-clicks: a plain one on a label still renames (its first click
+    // placed the cursor); Ctrl+double-click selects the region, opens no
+    // editor, and works on a locked song.
+    {
+        std::vector<MarkerBand> bands = view.markerBands();
+        const MarkerBand *verse = bandAt(bands, 2 * bar);
+        if (check(verse && !verse->label.isEmpty(), "navigation: the Verse band has no label")) {
+            view.commitEditCursor(5 * bar + 7);
+            doubleClick(strip, verse->labelRect.center());
+            check(editorOpen() && editor()->text() == QStringLiteral("Verse A") &&
+                      view.editCursorTick() == 2 * bar,
+                  "a double-click on a label did not rename, or left the cursor off the region");
+            if (editorOpen())
+                key(editor(), Qt::Key_Escape);
+        }
+        const auto ctrlDoubleClick = [&](QPointF pos) {
+            sendMouse(strip, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::ControlModifier);
+            sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::ControlModifier);
+            sendMouse(strip, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, Qt::ControlModifier);
+            sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::ControlModifier);
+        };
+        view.clearTimeSelection();
+        const int before = undo->index();
+        ctrlDoubleClick(QPointF(inVerseX, midY));
+        check(view.timeSelection().startTick == 2 * bar && view.timeSelection().endTick == 4 * bar,
+              "Ctrl+double-click did not select the region");
+        check(!editorOpen() && undo->index() == before,
+              "Ctrl+double-click opened the editor or wrote something");
+        bands = view.markerBands();
+        if (const MarkerBand *verseLabel = bandAt(bands, 2 * bar)) {
+            view.clearTimeSelection();
+            ctrlDoubleClick(verseLabel->labelRect.center());
+            check(view.timeSelection().startTick == 2 * bar && !editorOpen(),
+                  "Ctrl+double-click on a label renamed instead of selecting");
+        }
+        view.clearTimeSelection();
+        doc.setLocked(true);
+        ctrlDoubleClick(QPointF(xOf(5 * bar) + 10, midY));
+        check(view.timeSelection().startTick == 5 * bar && view.timeSelection().endTick == 6 * bar,
+              "Ctrl+double-click did not select a region of a locked song");
+        doc.setLocked(false);
+        view.clearTimeSelection();
+    }
+
+    // M6: previous / next, from the edit cursor while stopped.
+    {
+        const auto prev = [&](uint64_t from) {
+            view.commitEditCursor(from);
+            view.goToPreviousMarker();
+            return view.editCursorTick();
+        };
+        const auto next = [&](uint64_t from) {
+            view.commitEditCursor(from);
+            view.goToNextMarker();
+            return view.editCursorTick();
+        };
+        check(prev(2 * bar + 30) == 2 * bar, "previous from inside a region is not its start");
+        check(prev(2 * bar) == 0, "previous at a marker is not the marker before it");
+        check(next(2 * bar) == 4 * bar, "next at a marker is not the marker after it");
+        check(next(2 * bar + 30) == 4 * bar, "next from inside a region is not the next marker");
+        check(prev(7 * bar + 30) == 7 * bar && next(6 * bar + 1) == 7 * bar,
+              "previous / next into the last region failed");
+        status.clear();
+        check(next(7 * bar + 30) == 7 * bar + 30 && !view.goToNextMarker() && !status.isEmpty(),
+              "next after the last marker moved (wrapped?) or said nothing");
+        check(prev(0) == 0 && !view.goToPreviousMarker(), "previous at the first marker moved");
+        // Before the first marker (Intro removed): previous stays, next
+        // goes to the first.
+        doc.deleteMarker(0);
+        check(prev(bar) == bar && next(bar) == 2 * bar,
+              "previous / next before the first marker failed");
+        undo->undo();
+        // Stopped, a marker off-screen is scrolled into view.
+        view.zoomAroundContentX(8.0, 0.0);
+        view.goToStart();
+        check(xOf(7 * bar) > strip->width(), "navigation: the last marker is already on screen");
+        view.commitEditCursor(6 * bar + 30);
+        view.goToNextMarker();
+        check(view.editCursorTick() == 7 * bar && xOf(7 * bar) >= kGutterW &&
+                  xOf(7 * bar) < strip->width(),
+              "next did not scroll the marker into view");
+        view.zoomAroundContentX(1.0 / 8.0, 0.0);
+        view.goToStart();
+    }
+
+    // While playing they step from the playhead; previous within a beat
+    // of a marker steps past it.
+    {
+        view.commitEditCursor(0);
+        const uint64_t beat = bar / 4;
+        view.setPlayheadSample(timeline->sampleForTick(4 * bar + 3 * beat), true);
+        view.goToPreviousMarker();
+        check(view.editCursorTick() == 4 * bar, "playing, previous did not go to the region start");
+        view.setPlayheadSample(timeline->sampleForTick(4 * bar + beat / 2), true);
+        view.goToPreviousMarker();
+        check(view.editCursorTick() == 2 * bar,
+              "playing, previous just past a marker did not step back past it");
+        view.setPlayheadSample(timeline->sampleForTick(5 * bar + 3), true);
+        view.goToNextMarker();
+        check(view.editCursorTick() == 6 * bar, "playing, next did not step from the playhead");
+        view.setPlayheadSample(timeline->sampleForTick(beat / 2), true);
+        view.goToPreviousMarker();
+        check(view.editCursorTick() == 0,
+              "playing, previous just past the first marker did not restart it");
+        view.setPlayheadSample(0, false);
+    }
+
+    // The commands: listed (Markers, unbound by default: Ctrl+Left/Right
+    // are the roll's Nudge), and dispatched from the roll once bound.
+    {
+        auto &keys = keymap::Registry::instance();
+        for (const char *id : {"markers.previous", "markers.next"}) {
+            const keymap::CommandInfo info = keys.command(QString::fromLatin1(id));
+            check(info.id == QLatin1String(id) && info.category == QStringLiteral("Markers") &&
+                      keys.bindings(info.id).isEmpty(),
+                  "a marker navigation command is missing, misfiled or bound by default");
+        }
+        KeyboardShortcutsPage page;
+        int rows = 0;
+        if (auto *tree = page.findChild<QTreeWidget *>()) {
+            for (int i = 0; i < tree->topLevelItemCount(); i++) {
+                QTreeWidgetItem *category = tree->topLevelItem(i);
+                if (category->text(0) != QStringLiteral("Markers"))
+                    continue;
+                for (int j = 0; j < category->childCount(); j++) {
+                    const QString name = category->child(j)->text(0);
+                    rows += name == QStringLiteral("Go to Previous Marker") ||
+                            name == QStringLiteral("Go to Next Marker");
+                }
+            }
+        }
+        check(rows == 2, "Settings → Keyboard Shortcuts does not list the marker navigation rows");
+        keys.setBinding(QStringLiteral("markers.previous"),
+                        QKeySequence(Qt::ALT | Qt::Key_BracketLeft));
+        keys.setBinding(QStringLiteral("markers.next"),
+                        QKeySequence(Qt::ALT | Qt::Key_BracketRight));
+        view.commitEditCursor(2 * bar + 30);
+        key(&roll, Qt::Key_BracketRight, Qt::AltModifier);
+        check(view.editCursorTick() == 4 * bar, "the bound markers.next key did not dispatch");
+        key(&roll, Qt::Key_BracketLeft, Qt::AltModifier);
+        check(view.editCursorTick() == 2 * bar, "the bound markers.previous key did not dispatch");
+        keys.resetBinding(QStringLiteral("markers.previous"));
+        keys.resetBinding(QStringLiteral("markers.next"));
+    }
+
+    // M7: the current marker follows the edit cursor while stopped...
+    {
+        view.commitEditCursor(2 * bar + 30);
+        check(currentTick() == int64_t(2 * bar),
+              "the current marker does not hold the edit cursor");
+        currentChanges = 0;
+        view.commitEditCursor(2 * bar + 60);
+        check(currentChanges == 0, "a cursor move inside a region changed the current marker");
+        view.commitEditCursor(4 * bar);
+        check(currentTick() == int64_t(4 * bar) && currentChanges == 1,
+              "the current marker did not change at a marker tick");
+        view.commitEditCursor(view.markerSongEndTick() + 5 * bar);
+        check(currentTick() == -1, "a cursor past the song end has a current marker");
+        doc.deleteMarker(0);
+        view.commitEditCursor(bar);
+        check(currentTick() == -1, "a cursor before the first marker has a current marker");
+        undo->undo();
+        check(currentTick() == 0, "the current marker did not follow an undo");
+        view.setDocument(nullptr);
+        check(currentTick() == -1, "no document, yet a current marker");
+        view.setDocument(&doc);
+    }
+
+    // ...and the playhead while playing, repainting the strip only when it
+    // crosses a marker (stopped, the edit cursor again).
+    {
+        view.commitEditCursor(0);
+        view.setPlayheadSample(timeline->sampleForTick(2 * bar + 10), true);
+        check(currentTick() == int64_t(2 * bar),
+              "playing, the current marker ignores the playhead");
+        (void)strip->grab();
+        const quint64 painted = strip->diagnostics().contentPaintCount;
+        for (uint64_t t = 2 * bar + 20; t < 4 * bar; t += bar / 8)
+            view.setPlayheadSample(timeline->sampleForTick(t), true);
+        (void)strip->grab();
+        check(strip->diagnostics().contentPaintCount == painted,
+              "playhead frames inside one region repainted the strip");
+        view.setPlayheadSample(timeline->sampleForTick(4 * bar + 1), true);
+        check(currentTick() == int64_t(4 * bar), "playing, the current marker did not cross");
+        (void)strip->grab();
+        check(strip->diagnostics().contentPaintCount > painted,
+              "crossing a marker did not repaint the strip");
+        view.setPlayheadSample(timeline->sampleForTick(4 * bar + 1), false);
+        check(currentTick() == 0, "stopped, the current marker does not follow the edit cursor");
+    }
+
+    // Only a change to the current marker (or the marker list) announces:
+    // a note edit says nothing, renaming the current marker says so once.
+    {
+        view.commitEditCursor(2 * bar + 30);
+        currentChanges = 0;
+        doc.addNote(view.selectedTrack(), 2 * bar + 40, 60, 24, 100);
+        check(currentChanges == 0, "a note edit announced a current-marker change");
+        undo->undo();
+        check(currentChanges == 0, "undoing a note edit announced a current-marker change");
+        doc.setMarker(2 * bar, QStringLiteral("Verse renamed"));
+        check(currentChanges == 1 && view.currentMarker() &&
+                  view.currentMarker()->text == QStringLiteral("Verse renamed"),
+              "renaming the current marker did not announce it exactly once");
+        undo->undo();
+    }
+
+    // Playing onto a marker exactly: the playhead's tick round trip lands a
+    // hair under it (checked, so this keeps covering that case), yet the
+    // marker is current, next steps on past it, a band click lands on it.
+    {
+        // A tempo whose ticks are a fractional number of samples, if the
+        // song's own isn't one (each change is undone below).
+        uint64_t probeTick = 0;
+        int tempoEdits = 0;
+        for (int bpm : {0, 97, 113, 131, 77}) {
+            if (bpm && bpm != doc.startTempo()) {
+                doc.setStartTempo(bpm);
+                tempoEdits++;
+            }
+            for (uint64_t t = 2 * bar + 1; t < 4 * bar && !probeTick; t++) {
+                if (timeline->tickForSample(timeline->sampleForTick(t)) < double(t))
+                    probeTick = t;
+            }
+            if (probeTick)
+                break;
+        }
+        if (check(probeTick != 0, "navigation: no tick whose sample round trip lands under it")) {
+            check(doc.setMarker(probeTick, QStringLiteral("Probe")),
+                  "the probe marker did not add");
+            check(timeline->tickForSample(timeline->sampleForTick(probeTick)) < double(probeTick),
+                  "navigation: the probe tick's round trip no longer lands under it");
+            // The main window's seek: playback (and the view) jump to the
+            // edit cursor's sample.
+            bool seekOnMove = true;
+            const QMetaObject::Connection seek =
+                QObject::connect(&view, &SongView::editCursorMoved, &view, [&](uint64_t tick) {
+                    if (seekOnMove)
+                        view.setPlayheadSample(timeline->sampleForTick(tick), true);
+                });
+            view.setPlayheadSample(timeline->sampleForTick(probeTick), true);
+            check(currentTick() == int64_t(probeTick) && view.markerPositionTick() == probeTick,
+                  "playing exactly onto a marker left the region before it current");
+            view.setPlayheadSample(timeline->sampleForTick(2 * bar), true);
+            view.goToNextMarker();
+            check(view.editCursorTick() == probeTick && currentTick() == int64_t(probeTick),
+                  "playing, next did not make the marker it landed on current");
+            view.goToNextMarker();
+            check(view.editCursorTick() == 4 * bar,
+                  "playing, next twice did not advance two markers");
+            view.setPlayheadSample(timeline->sampleForTick(4 * bar + 10), true);
+            const std::vector<MarkerBand> bands = view.markerBands();
+            if (const MarkerBand *probe = bandAt(bands, probeTick)) {
+                click(strip, QPointF((probe->x0 + probe->x1) / 2, midY));
+                check(view.editCursorTick() == probeTick && currentTick() == int64_t(probeTick),
+                      "playing, a band click did not make its marker current");
+                // The stripe's top row: the click focused the marker, whose
+                // ring runs along the band's foot.
+                const QImage image = strip->grab().toImage();
+                const int y = int(std::floor((strip->height() - 3 * layout::singlePixel()) * dpr));
+                check(QColor(image.pixel(int(((probe->x0 + probe->x1) / 2) * dpr), y)) ==
+                          themes::color(themes::Role::song_view_marker_current),
+                      "playing, the clicked band does not carry the stripe");
+            }
+            seekOnMove = false;
+            QObject::disconnect(seek);
+            view.setPlayheadSample(0, false);
+            undo->undo();
+        }
+        for (; tempoEdits > 0; tempoEdits--)
+            undo->undo();
+    }
+
+    // A live edge drag while playing: the stripe follows the dragged
+    // region as the playhead moves, with the mouse still.
+    {
+        view.commitEditCursor(0);
+        view.setPlayheadSample(timeline->sampleForTick(2 * bar + 10), true);
+        const int before = undo->index();
+        sendMouse(strip, QEvent::MouseButtonPress, QPointF(xOf(2 * bar), midY), Qt::LeftButton);
+        sendMouse(strip, QEvent::MouseMove, QPointF((xOf(2 * bar) + xOf(3 * bar)) / 2, midY),
+                  Qt::LeftButton);
+        sendMouse(strip, QEvent::MouseMove, QPointF(xOf(3 * bar), midY), Qt::LeftButton);
+        (void)strip->grab();
+        view.setPlayheadSample(timeline->sampleForTick(3 * bar + 10), true);
+        const QImage image = strip->grab().toImage();
+        const int y = int(std::floor((strip->height() - 2 * layout::singlePixel()) * dpr));
+        const QColor current = themes::color(themes::Role::song_view_marker_current);
+        check(QColor(image.pixel(int(((xOf(3 * bar) + xOf(4 * bar)) / 2) * dpr), y)) == current &&
+                  QColor(image.pixel(int(xOf(bar) * dpr), y)) != current,
+              "during a live edge drag the stripe did not follow the playhead");
+        sendMouse(strip, QEvent::MouseButtonRelease, QPointF(xOf(3 * bar), midY), Qt::LeftButton);
+        if (undo->index() == before + 1)
+            undo->undo();
+        view.setPlayheadSample(0, false);
+    }
+
+    // The highlight: a stripe in the current role at the band's foot, the
+    // other bands plain.
+    {
+        view.commitEditCursor(2 * bar + 30);
+        const QImage image = strip->grab().toImage();
+        const QColor current = themes::color(themes::Role::song_view_marker_current);
+        const QColor fill = themes::color(themes::Role::song_view_marker_band);
+        const qreal px = layout::singlePixel();
+        const int footY = int(std::floor((strip->height() - px - px) * dpr));
+        const auto probe = [&](uint64_t from, uint64_t to, qreal y) {
+            const qreal x = (xOf(from) + xOf(to)) / 2 + 7;
+            return QColor(image.pixel(int(x * dpr), int(y)));
+        };
+        check(current != fill && probe(2 * bar, 4 * bar, footY) == current,
+              "the current band does not carry the current stripe");
+        check(probe(4 * bar, 5 * bar, footY) == fill,
+              "a band that is not current carries the stripe");
+        check(probe(2 * bar, 4 * bar, std::floor(midY * dpr)) != current,
+              "the current stripe fills more than the band's foot");
+        view.commitEditCursor(4 * bar + 5);
+        const QImage moved = strip->grab().toImage();
+        check(QColor(moved.pixel(int(((xOf(2 * bar) + xOf(4 * bar)) / 2 + 7) * dpr), footY)) ==
+                      fill &&
+                  QColor(moved.pixel(int(((xOf(4 * bar) + xOf(5 * bar)) / 2 + 7) * dpr), footY)) ==
+                      current,
+              "the stripe did not follow the edit cursor");
+        // Playing: the playhead's band, not the edit cursor's.
+        view.commitEditCursor(5 * bar + 5);
+        view.setPlayheadSample(timeline->sampleForTick(2 * bar + 5), true);
+        const QImage playing = strip->grab().toImage();
+        check(QColor(playing.pixel(int(((xOf(2 * bar) + xOf(4 * bar)) / 2 + 7) * dpr), footY)) ==
+                      current &&
+                  QColor(playing.pixel(int(((xOf(5 * bar) + xOf(6 * bar)) / 2 + 7) * dpr),
+                                       footY)) == fill,
+              "playing, the stripe is not on the playhead's band");
+        view.setPlayheadSample(0, false);
+    }
+    view.setDocument(nullptr);
+}
+
 } // namespace
 
 bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
@@ -1293,6 +1756,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
             out.write(bytes);
     }
     checkStrip(*info, bar);
+    checkNavigation(*info, bar);
     {
         MainWindow window;
         window.show();
