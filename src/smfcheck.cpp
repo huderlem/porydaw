@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "core/noteends.h"
 #include "core/smf.h"
 #include "core/songdocument.h"
 #include "project/decompproject.h"
@@ -29,6 +30,9 @@ extern "C" {
 //  3. Defense in depth at the engine boundary: program/key values above 127
 //     are ignored by the engine API instead of indexing its 128-entry
 //     voicegroup, keysplit, and rhythm tables.
+//  4. Loading keeps unterminated notes as they are (opening a song never
+//     modifies it); the import-path repair (endUnterminatedNotes) ends them
+//     all, in linear time on the same hostile shapes.
 
 namespace {
 
@@ -266,6 +270,7 @@ int runSmfCheck()
                              kNoteOns);
                 failures++;
             } else if (!notes.front().unterminated() || !notes.back().unterminated()) {
+                // The LOAD path: only import repairs (property 4).
                 std::fprintf(stderr, "smfcheck: FAIL: unterminated note gained an end\n");
                 failures++;
             }
@@ -274,6 +279,102 @@ int runSmfCheck()
                              "smfcheck: FAIL: pairing %d unterminated note-ons took %lld ms\n",
                              kNoteOns, static_cast<long long>(ms));
                 failures++;
+            }
+            // The document's repair edit and its undo stay linear too (one
+            // batch merge per chunk, not one vector insert per end).
+            timer.restart();
+            const int ended = doc.endUnterminatedNotes();
+            const int left = doc.unterminatedNoteCount();
+            doc.undoStack()->undo();
+            const qint64 editMs = timer.elapsed();
+            if (ended != kNoteOns || left != 0 || doc.unterminatedNoteCount() != kNoteOns) {
+                std::fprintf(stderr,
+                             "smfcheck: FAIL: document repair ended %d (%d left, %d after undo)\n",
+                             ended, left, doc.unterminatedNoteCount());
+                failures++;
+            }
+            if (editMs > 10000) {
+                std::fprintf(stderr,
+                             "smfcheck: FAIL: document repair of %d note-ons + undo took %lld ms\n",
+                             kNoteOns, static_cast<long long>(editMs));
+                failures++;
+            }
+        }
+    }
+
+    // 4b. The import repair on the hostile shapes: every note-on chains to
+    // the next (300000 ends), and the all-one-tick variant (one shared
+    // end), both linear — and nothing is left unterminated.
+    for (const bool oneTick : {false, true}) {
+        constexpr int kNoteOns = 300000;
+        SmfFile smf;
+        smf.format = 1;
+        smf.division = 24;
+        smf.tracks.resize(2);
+        SmfTrack &t = smf.tracks[1];
+        t.events.reserve(kNoteOns);
+        for (int i = 0; i < kNoteOns; i++)
+            t.events.push_back(channelEvent(oneTick ? 0 : uint64_t(i), 0x90, 60, 100));
+        t.endTick = oneTick ? 0 : kNoteOns - 1;
+        QElapsedTimer timer;
+        timer.start();
+        const int ended = endUnterminatedNotes(&smf);
+        const qint64 ms = timer.elapsed();
+        const size_t wantEvents = oneTick ? kNoteOns + 1 : 2 * size_t(kNoteOns);
+        if (ended != kNoteOns || countUnterminatedNotes(smf) != 0 ||
+            t.events.size() != wantEvents) {
+            std::fprintf(stderr,
+                         "smfcheck: FAIL: import repair of %d note-ons (%s) ended %d, "
+                         "%d left, %zu events\n",
+                         kNoteOns, oneTick ? "one tick" : "chained", ended,
+                         countUnterminatedNotes(smf), t.events.size());
+            failures++;
+        } else if (oneTick && t.events.back().tick != 24) {
+            std::fprintf(stderr, "smfcheck: FAIL: one-tick repair end at %llu, want 24\n",
+                         static_cast<unsigned long long>(t.events.back().tick));
+            failures++;
+        }
+        if (ms > 10000) {
+            std::fprintf(stderr, "smfcheck: FAIL: import repair of %d note-ons took %lld ms\n",
+                         kNoteOns, static_cast<long long>(ms));
+            failures++;
+        }
+    }
+
+    // 4c. The import repair keeps pairing semantics: on property 3's
+    // fixture only D (key 64 @30, unterminated) changes, ending at the
+    // song's last event (tick 39); F's out-of-range key still pairs with
+    // its own raw byte, and every other note keeps its partner.
+    {
+        SmfFile smf;
+        smf.format = 1;
+        smf.division = 24;
+        smf.tracks.resize(2);
+        SmfTrack &t = smf.tracks[1];
+        t.events.push_back(channelEvent(0, 0x90, 60, 100));
+        t.events.push_back(channelEvent(20, 0x80, 60, 0));
+        t.events.push_back(channelEvent(30, 0x90, 64, 50));   // unterminated
+        t.events.push_back(channelEvent(31, 0x90, 0x83, 60)); // ends at 39
+        t.events.push_back(channelEvent(33, 0x80, 0x03, 0));
+        t.events.push_back(channelEvent(39, 0x80, 0x83, 0));
+        t.endTick = 40;
+        if (endUnterminatedNotes(&smf) != 1 || countUnterminatedNotes(smf) != 0) {
+            std::fprintf(stderr, "smfcheck: FAIL: import repair did not end exactly D\n");
+            failures++;
+        } else {
+            SongDocument doc;
+            QString error;
+            if (!loadDocument(smf, dir, "repaired", &doc, &error)) {
+                std::fprintf(stderr, "smfcheck: FAIL: repaired song load: %s\n",
+                             qUtf8Printable(error));
+                failures++;
+            } else {
+                const std::vector<DocNote> notes = doc.notesForTrack(engineTrackForChunk(doc, 1));
+                // The new end lands at the end of tick 39's group (index
+                // 6, after F's own end: ends only move ahead of note-ons).
+                failures += checkNote(notes, 0, 0, 1, 20, 60, 100, 0);
+                failures += checkNote(notes, 1, 2, 6, 9, 64, 50, 0);
+                failures += checkNote(notes, 2, 3, 5, 8, 0x83, 60, 0);
             }
         }
     }

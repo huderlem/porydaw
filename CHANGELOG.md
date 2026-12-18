@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       - A key can have a mode, like F Lydian or D Dorian: pick it in the key dialog's `Mode` list (or beside the key in Song Settings).
    - Markers named after a chord, like "Am7" or "C/E", are specially handled as "chord markers". They're tinted, show their Roman numeral when the song has a key ("Am7 · i7"), and clicking one plays the chord out loud.
    - Name a marker with a Roman numeral, like "IV" or "V7", and it shows the chord it stands for in the song's key ("IV · F").
+- Unterminated `note on` MIDI commands are now ended when importing a MIDI file, or by clicking an informational banner.
 
 ## [1.4.0] - 2026-10-31
 

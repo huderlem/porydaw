@@ -29,7 +29,14 @@ screenshots. -->
 <!-- TODO: One friendly paragraph: exported MIDIs often stack redundant
 setup events; the wizard quietly drops same-tick duplicates and keeps the
 one that would actually sound. Notes and loop/text markers are never
-touched. Reassure: your original .mid file is never modified. -->
+touched. Reassure: your original .mid file is never modified.
+Also: a note with no end (a note-on without a note-off) fails the ROM
+build, so import gives each one an end — at the next note on the same key,
+otherwise at the end of the song (never past the loop end, never
+zero-length). Songs already in
+the project are never changed on open; instead the tab shows a warning
+with an "End unterminated notes" button (also Edit → End Unterminated
+Notes). -->
 
 ## Choosing instruments
 

@@ -14,6 +14,7 @@
 #include <cstdio>
 
 #include "core/midiimport.h"
+#include "core/noteends.h"
 #include "core/smf.h"
 #include "core/songdocument.h"
 #include "mainwindow.h"
@@ -1598,6 +1599,40 @@ int runOnboardCheck(const QString &projectRoot, const QString &mid2agbPath)
                   tempoBlobs(strayCleaned.tracks[2]).isEmpty() &&
                   tempoBlobs(strayCleaned.tracks[0]).size() == 4,
               "wizard: songFile() did not move foreign tempo metas");
+
+        // Unterminated notes: mid2agb refuses them, so the wizard end gives
+        // each one an end silently (core/noteends.h), after the rescale —
+        // a 100-division source (not a multiple of 24, so the rescale is on)
+        // lands on 24, where the song's last event (tick 200 -> 48) is the
+        // end and a note there gets one beat (24).
+        SmfFile open;
+        open.format = 1;
+        open.division = 100;
+        open.tracks.resize(2);
+        auto noteOn = [](uint64_t tick, uint8_t key) {
+            SmfEvent ev;
+            ev.tick = tick;
+            ev.status = 0x90;
+            ev.data0 = key;
+            ev.data1 = 100;
+            return ev;
+        };
+        open.tracks[1].events = {noteOn(0, 60), noteOn(100, 60), noteOn(200, 62)};
+        open.tracks[1].endTick = 200;
+        check(countUnterminatedNotes(open) == 3, "note ends: fixture miscounted");
+        NewSongWizard openWizard(&project, open, QStringLiteral("open.mid"), vgArgs);
+        const SmfFile ended = openWizard.songFile();
+        check(countUnterminatedNotes(ended) == 0 && ended.division == 24,
+              "wizard: songFile() left unterminated notes");
+        {
+            std::vector<std::pair<uint64_t, uint8_t>> ends;
+            for (const SmfEvent &ev : ended.tracks[1].events) {
+                if (ev.isNoteEnd())
+                    ends.emplace_back(ev.tick, ev.data0);
+            }
+            check(ends == (std::vector<std::pair<uint64_t, uint8_t>>{{24, 60}, {48, 60}, {72, 62}}),
+                  "wizard: songFile() ended notes off the rule");
+        }
     }
 
     const QString importLabel = QStringLiteral("mus_onboardcheck_import");

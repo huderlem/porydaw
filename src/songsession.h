@@ -145,6 +145,9 @@ struct SongSession {
     // A draft's banner strip in the view (MainWindow::updateDraftBanner);
     // null once the session is no longer a draft.
     QWidget *draftBanner = nullptr;
+    // The unterminated-notes warning strip (MainWindow::updateNoteEndBanner);
+    // created the first time the song has any, hidden while it has none.
+    QWidget *noteEndBanner = nullptr;
     SongDocument doc;
     std::unique_ptr<VoicegroupSource> vgSource;
     std::unique_ptr<MidiTimeline> timeline;

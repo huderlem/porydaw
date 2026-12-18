@@ -207,6 +207,8 @@ qt_add_library(porydaw_app STATIC
     src/core/velocitymodel.h
     src/core/midiimport.cpp
     src/core/midiimport.h
+    src/core/noteends.cpp
+    src/core/noteends.h
     src/project/decompproject.cpp
     src/project/decompproject.h
     src/project/songregistry.cpp

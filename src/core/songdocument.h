@@ -460,6 +460,17 @@ class SongDocument : public QObject
     // chunk's last event.
     void setTrackEndTick(int smfTrack, uint64_t tick);
 
+    // Note-ons with no end (DocNote::unterminated, every chunk): mid2agb
+    // refuses to build a song with any. Cached, refreshed on every load and
+    // published mutation, so it is free to read on any repaint.
+    int unterminatedNoteCount() const { return m_unterminatedNotes; }
+    // Gives every unterminated note an end by the repair rule MIDI import
+    // applies (core/noteends.h: chained to the slot's next note-on, else
+    // the song's end, never past the loop end, never zero-length), as one
+    // undoable command.
+    // Returns the number of notes ended; 0 pushes nothing.
+    int endUnterminatedNotes();
+
     // Move or create a loop marker; tick == -1 removes it.
     void setLoopTick(bool endMarker, int64_t tick);
 
@@ -642,7 +653,11 @@ class SongDocument : public QObject
             InsertTrack, // insert trackData as chunk smfTrack
             RemoveTrack, // remove chunk smfTrack (contents recorded on apply)
             SetTrackEnd, // set chunk endTick to event.tick (old recorded on apply)
-            MoveTrack    // move chunk smfTrack so it lands at index smfTrackTo
+            MoveTrack,   // move chunk smfTrack so it lands at index smfTrackTo
+            InsertEvents // merge tick-sorted `events` into chunk smfTrack at their
+                         // canonical positions in one linear pass (indices recorded
+                         // on apply, ascending); for batches too big for one
+                         // InsertEvent each
         } type;
         int smfTrack = 0;
         int smfTrackTo = 0;      // MoveTrack: the chunk's index after the move
@@ -655,7 +670,10 @@ class SongDocument : public QObject
         // identity, keep it. Otherwise applyOps mints a fresh id on first
         // apply and sets this, so redo replays the same identity.
         bool preservesNoteId = false;
-        SmfTrack trackData; // InsertTrack: content; RemoveTrack: recorded on apply
+        SmfTrack trackData;           // InsertTrack: content; RemoveTrack: recorded on apply
+        std::vector<SmfEvent> events; // InsertEvents: the batch (no note-ons)
+        std::vector<size_t> limits;   // InsertEvents: insertEventsCanonical's caps
+        std::vector<size_t> indices;  // InsertEvents: recorded on apply
     };
     // What trackRemap diffs against: the chunk count and engine mapping
     // before a command's ops applied.
@@ -782,6 +800,7 @@ class SongDocument : public QObject
     bool m_hadCfgLine = false;
     QUndoStack m_undoStack;
     uint64_t m_revision = 0;
+    int m_unterminatedNotes = 0;
     bool m_locked = false;
     int m_editGroupDepth = 0;
     bool m_pushing = false;

@@ -1261,6 +1261,278 @@ int documentContractFailures()
     return failures;
 }
 
+// SongDocument::endUnterminatedNotes (core/noteends.h's rule) on synthetic
+// fixtures: chaining to the slot's next note-on, the song-end case, a loop
+// end past the last note, the one-beat minimum at the song's last tick,
+// same-tick twins sharing one end, channel and raw-key-byte isolation
+// across chunks, one undo entry that restores the exact original bytes, and
+// the cached count following edits, undo and redo.
+int noteEndFailures()
+{
+    int failures = 0;
+    auto fail = [&failures](const char *what) {
+        std::fprintf(stderr, "editcheck: FAIL note-ends: %s\n", what);
+        failures++;
+    };
+    auto chEvent = [](uint8_t status, uint64_t tick, uint8_t d0, uint8_t d1) {
+        SmfEvent ev;
+        ev.tick = tick;
+        ev.status = status;
+        ev.data0 = d0;
+        ev.data1 = d1;
+        return ev;
+    };
+    auto text = [](uint64_t tick, const char *str) {
+        SmfEvent ev;
+        ev.tick = tick;
+        ev.status = 0xFF;
+        ev.metaType = 0x06;
+        ev.blob = QByteArray(str);
+        return ev;
+    };
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) {
+        fail("no temp dir");
+        return failures;
+    }
+    auto load = [&tmp](const SmfFile &smf, const char *name, SongDocument *doc) {
+        SongInfo info;
+        info.label = QString::fromLatin1(name);
+        info.midPath = tmp.path() + QStringLiteral("/%1.mid").arg(info.label);
+        info.hasMid = true;
+        QString error;
+        return smf.writeFile(info.midPath, &error) && doc->load(info, &error);
+    };
+    // (tick, key, channel) -> duration, UINT32_MAX for unterminated.
+    using NoteShape = std::tuple<uint64_t, uint8_t, uint8_t, uint32_t>;
+    auto shapes = [](const SongDocument &doc, int engineTrack) {
+        std::vector<NoteShape> out;
+        for (const DocNote &n : doc.notesForTrack(engineTrack))
+            out.emplace_back(n.tick, n.key, n.channel, n.unterminated() ? UINT32_MAX : n.duration);
+        return out;
+    };
+
+    // Fixture A. Song end = 100 (the last event, chunk 2's tick-100 events).
+    SmfFile smf;
+    smf.format = 1;
+    smf.division = 24;
+    SmfTrack conductor;
+    conductor.events.push_back(text(0, "note-end fixture"));
+    conductor.endTick = 100;
+    smf.tracks.push_back(conductor);
+    SmfTrack one;
+    one.events.push_back(chEvent(0xC0, 0, 1, 0));
+    one.events.push_back(chEvent(0x90, 0, 60, 100)); // terminated
+    one.events.push_back(chEvent(0x80, 10, 60, 0));
+    one.events.push_back(chEvent(0x90, 20, 60, 100));   // chains to 40
+    one.events.push_back(chEvent(0x91, 25, 60, 100));   // channel 1: song end, not 40
+    one.events.push_back(chEvent(0x90, 30, 0x83, 100)); // raw key 0x83: song end
+    one.events.push_back(chEvent(0x80, 35, 0x03, 0));   // 0x83's masked twin: stays orphan
+    one.events.push_back(chEvent(0x90, 40, 60, 90));    // same-tick twins: one end at 70
+    one.events.push_back(chEvent(0x90, 40, 60, 80));
+    one.events.push_back(chEvent(0x90, 70, 60, 70)); // last of the slot: song end
+    // A foreign-file setter AFTER the same-tick note-on: canonical placement
+    // alone would put the chained end at 70 behind that note-on.
+    one.events.push_back(chEvent(0xB0, 70, 7, 100));
+    one.endTick = 100;
+    smf.tracks.push_back(one);
+    SmfTrack two;
+    two.events.push_back(chEvent(0xC2, 0, 2, 0));
+    two.events.push_back(chEvent(0xB2, 100, 7, 100));
+    two.events.push_back(chEvent(0x92, 100, 64, 100)); // at the song end: one beat
+    two.endTick = 100;
+    smf.tracks.push_back(two);
+
+    SongDocument doc;
+    if (!load(smf, "noteends", &doc)) {
+        fail("could not write/load fixture A");
+        return failures;
+    }
+    int changedSignals = 0;
+    int countAtSignal = -1;
+    QObject::connect(&doc, &SongDocument::documentChanged, [&] {
+        changedSignals++;
+        countAtSignal = doc.unterminatedNoteCount();
+    });
+    const QByteArray baseline = doc.smf().write();
+    if (doc.unterminatedNoteCount() != 7)
+        fail("load did not count 7 unterminated notes");
+    const int undoCount = doc.undoStack()->count();
+    const uint64_t revision = doc.revision();
+    const int ended = doc.endUnterminatedNotes();
+    if (ended != 7)
+        fail("endUnterminatedNotes did not report 7 notes");
+    if (doc.undoStack()->count() != undoCount + 1 || doc.revision() != revision + 1 ||
+        changedSignals != 1)
+        fail("the edit was not one undo entry published once");
+    if (doc.unterminatedNoteCount() != 0 || countAtSignal != 0)
+        fail("the count did not reach 0 by the edit's documentChanged");
+    if (!tracksSorted(doc.smf()))
+        fail("events unsorted after the edit");
+    const std::vector<NoteShape> wantOne = {
+        {0, 60, 0, 10},  {20, 60, 0, 20}, {25, 60, 1, 75}, {30, 0x83, 0, 70},
+        {40, 60, 0, 30}, {40, 60, 0, 30}, {70, 60, 0, 30},
+    };
+    if (shapes(doc, 0) != wantOne)
+        fail("chunk 1 notes did not end by the rule (chain, channel, raw key, twins)");
+    const std::vector<NoteShape> wantTwo = {{100, 64, 2, 24}};
+    if (shapes(doc, 1) != wantTwo)
+        fail("a note at the song's last tick did not get one beat");
+    {
+        // The masked twin's orphan end is untouched; every new end is a
+        // velocity-0 note-on, and the chained end sits ahead of the
+        // same-tick note-ons it must not be claimed by.
+        const auto &evs = doc.smf().tracks[1].events;
+        int orphans = 0, vel0 = 0;
+        size_t endAt40 = SIZE_MAX, firstOnAt40 = SIZE_MAX;
+        for (size_t i = 0; i < evs.size(); i++) {
+            const SmfEvent &ev = evs[i];
+            orphans += ev.status == 0x80 && ev.data0 == 0x03 ? 1 : 0;
+            vel0 += ev.typeNibble() == 0x9 && ev.data1 == 0 ? 1 : 0;
+            if (ev.tick == 40 && ev.isNoteEnd() && endAt40 == SIZE_MAX)
+                endAt40 = i;
+            if (ev.tick == 40 && ev.isNoteOn() && firstOnAt40 == SIZE_MAX)
+                firstOnAt40 = i;
+        }
+        if (orphans != 1)
+            fail("the masked twin's orphan end changed");
+        if (vel0 != 5)
+            fail("chunk 1 did not get exactly 5 velocity-0 ends");
+        if (endAt40 == SIZE_MAX || firstOnAt40 == SIZE_MAX || endAt40 > firstOnAt40)
+            fail("the chained end does not precede the same-tick note-ons");
+        if (doc.smf().tracks[2].endTick != 124)
+            fail("the one-beat end did not grow its chunk's end tick");
+    }
+    if (doc.endUnterminatedNotes() != 0 || doc.undoStack()->count() != undoCount + 1)
+        fail("a second call pushed something");
+    const QByteArray repaired = doc.smf().write();
+    changedSignals = 0;
+    doc.undoStack()->undo();
+    if (doc.smf().write() != baseline || doc.unterminatedNoteCount() != 7 || countAtSignal != 7 ||
+        changedSignals != 1)
+        fail("undo did not restore the exact original bytes and count");
+    doc.undoStack()->redo();
+    if (doc.smf().write() != repaired || doc.unterminatedNoteCount() != 0)
+        fail("redo did not reproduce the repair");
+    // A live edit that orphans a note-on (the raw editor's prerogative)
+    // shows up in the count straight away.
+    {
+        const auto &evs = doc.smf().tracks[1].events;
+        size_t endIndex = SIZE_MAX;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (evs[i].tick == 10 && evs[i].isNoteEnd())
+                endIndex = i;
+        }
+        doc.deleteRawEvents(1, {endIndex});
+        // 60@0 now pairs with the end at 40 — still terminated; the count
+        // stays 0.
+        if (doc.unterminatedNoteCount() != 0)
+            fail("count changed for a delete that orphans nothing");
+        doc.insertRawEvent(1, chEvent(0x95, 200, 50, 100));
+        if (doc.unterminatedNoteCount() != 1)
+            fail("count did not follow a raw insert of an orphan note-on");
+        doc.undoStack()->undo();
+        doc.undoStack()->undo();
+        if (doc.smf().write() != repaired)
+            fail("undoing the raw edits did not restore the repaired file");
+    }
+
+    // Fixture B: a loop end marker past the last note is the song's end.
+    {
+        SmfFile loop;
+        loop.format = 1;
+        loop.division = 24;
+        SmfTrack c;
+        c.events.push_back(text(0, "["));
+        c.events.push_back(text(96, "]"));
+        c.endTick = 96;
+        loop.tracks.push_back(c);
+        SmfTrack t;
+        t.events.push_back(chEvent(0xC0, 0, 1, 0));
+        t.events.push_back(chEvent(0x90, 10, 60, 100));
+        t.events.push_back(chEvent(0xB0, 20, 7, 90));
+        t.endTick = 20;
+        loop.tracks.push_back(t);
+        SongDocument loopDoc;
+        if (!load(loop, "noteendsloop", &loopDoc)) {
+            fail("could not write/load fixture B");
+        } else {
+            const QByteArray before = loopDoc.smf().write();
+            const std::vector<NoteShape> want = {{10, 60, 0, 86}};
+            if (loopDoc.endUnterminatedNotes() != 1 || shapes(loopDoc, 0) != want)
+                fail("the note did not end at the later loop end");
+            loopDoc.undoStack()->undo();
+            if (loopDoc.smf().write() != before)
+                fail("fixture B undo did not restore the original bytes");
+        }
+    }
+
+    // Fixtures D/E: never across the loop end (mid2agb would write TIE with
+    // its EOT past the GOTO — held forever, stacking every pass). D: the
+    // song end (a note on another track ends at 120) lies past the loop
+    // end at 96. E: the chained next note-on (1100) lies past the loop end
+    // (1000); that next note, starting after the loop end, keeps the plain
+    // rule (song end 1200).
+    for (const bool chained : {false, true}) {
+        SmfFile loop;
+        loop.format = 1;
+        loop.division = 24;
+        const uint64_t loopEnd = chained ? 1000 : 96;
+        SmfTrack c;
+        c.events.push_back(text(0, "["));
+        c.events.push_back(text(loopEnd, "]"));
+        c.endTick = loopEnd;
+        loop.tracks.push_back(c);
+        SmfTrack t;
+        t.events.push_back(chEvent(0xC0, 0, 1, 0));
+        if (chained) {
+            t.events.push_back(chEvent(0x90, 900, 60, 100));
+            t.events.push_back(chEvent(0x90, 1100, 60, 100));
+        } else {
+            t.events.push_back(chEvent(0x90, 0, 60, 100));
+        }
+        t.endTick = chained ? 1100 : 0;
+        loop.tracks.push_back(t);
+        SmfTrack other;
+        other.events.push_back(chEvent(0xC1, 0, 1, 0));
+        other.events.push_back(chEvent(0x91, chained ? 1150 : 80, 61, 100));
+        other.events.push_back(chEvent(0x91, chained ? 1200 : 120, 61, 0));
+        other.endTick = chained ? 1200 : 120;
+        loop.tracks.push_back(other);
+        SongDocument loopDoc;
+        if (!load(loop, chained ? "noteendsloopchain" : "noteendsloopend", &loopDoc)) {
+            fail("could not write/load fixture D/E");
+            continue;
+        }
+        const std::vector<NoteShape> want =
+            chained ? std::vector<NoteShape>{{900, 60, 0, 100}, {1100, 60, 0, 100}}
+                    : std::vector<NoteShape>{{0, 60, 0, 96}};
+        if (loopDoc.endUnterminatedNotes() != int(want.size()) || shapes(loopDoc, 0) != want)
+            fail(chained ? "a chained end crossed the loop end"
+                         : "a song-end end crossed the loop end");
+    }
+
+    // Fixture C: a locked (read-only) document is never repaired.
+    {
+        SmfFile lockedFile;
+        lockedFile.format = 1;
+        lockedFile.division = 24;
+        SmfTrack t;
+        t.events.push_back(chEvent(0x90, 0, 60, 100));
+        t.endTick = 0;
+        lockedFile.tracks.push_back(t);
+        SongDocument lockedDoc;
+        if (!load(lockedFile, "noteendslocked", &lockedDoc)) {
+            fail("could not write/load fixture C");
+        } else {
+            lockedDoc.setLocked(true);
+            if (lockedDoc.endUnterminatedNotes() != 0 || lockedDoc.unterminatedNoteCount() != 1)
+                fail("a locked document was repaired");
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int runEditCheck(const QString &projectRoot)
@@ -3182,6 +3454,7 @@ int runEditCheck(const QString &projectRoot)
     }
 
     failures += documentContractFailures();
+    failures += noteEndFailures();
 
     std::printf("editcheck: %d songs in %lld ms\n", checked, (long long)timer.elapsed());
     std::printf("editcheck: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

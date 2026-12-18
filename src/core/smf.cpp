@@ -414,3 +414,38 @@ void convertToFormat1(SmfFile *smf)
         smf->tracks.push_back(std::move(channels[c]));
     }
 }
+
+size_t smfCanonicalInsertIndex(const std::vector<SmfEvent> &evs, const SmfEvent &ev)
+{
+    // End of the tick group, so unedited same-tick data keeps its original
+    // relative order (mid2agb stable-sorts by time+type, so same-type order
+    // within a tick is significant).
+    auto it = std::upper_bound(evs.begin(), evs.end(), ev.tick,
+                               [](uint64_t t, const SmfEvent &e) { return t < e.tick; });
+    // Setup events (program change, CC, bend) must precede same-tick notes
+    // or the note plays with the stale value — both here and in mid2agb,
+    // which keeps file order within a tick.
+    if (ev.isChannel() && ev.typeNibble() >= 0xB) {
+        while (it != evs.begin()) {
+            const SmfEvent &prev = *std::prev(it);
+            if (prev.tick != ev.tick || !prev.isChannel() || prev.typeNibble() > 0x9)
+                break;
+            --it;
+        }
+    }
+    // A note end must precede same-tick note-ons: pairing (here and in
+    // mid2agb) gives every note-on the first same-key end that follows it,
+    // so an end landing after an on at the same tick gets claimed by that
+    // later note — the earlier note swallows its neighbors and the real end
+    // goes orphaned. Canonical intra-tick order is setup events, note ends,
+    // note-ons.
+    if (ev.isChannel() && ev.isNoteEnd()) {
+        while (it != evs.begin()) {
+            const SmfEvent &prev = *std::prev(it);
+            if (prev.tick != ev.tick || !prev.isNoteOn())
+                break;
+            --it;
+        }
+    }
+    return size_t(it - evs.begin());
+}

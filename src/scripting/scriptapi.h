@@ -256,6 +256,9 @@ class EditApi : public ApiObject
     Q_INVOKABLE bool mergeTrack(int track, int target, const QVariantMap &options);
     Q_INVOKABLE bool moveTrack(int track, int target);
     Q_INVOKABLE void renameTrack(int track, const QString &name);
+    // Ends every unterminated note (SongDocument::endUnterminatedNotes'
+    // rule). → the number of notes ended.
+    Q_INVOKABLE int endUnterminatedNotes();
 
     // The roll's keyboard transpose/nudge on the current note selection.
     Q_INVOKABLE bool transposeSelection(int dKey);

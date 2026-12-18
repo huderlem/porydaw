@@ -9,9 +9,11 @@
 
 // External-MIDI import analysis (SPEC.md §6.2): everything the import wizard
 // shows about an arbitrary .mid before it becomes a project song. The
-// analysis pass is a pure lens; the import itself applies two transforms —
-// a silent same-tick setter dedup (removeRedundantSetterEvents) and an
-// optional division rescale onto the m4a clock grid.
+// analysis pass is a pure lens; the import itself applies its transforms —
+// the tempo move (moveTempoMetasToFirstChunk), a silent same-tick setter
+// dedup (removeRedundantSetterEvents), an optional division rescale onto the
+// m4a clock grid, and a silent end for every unterminated note
+// (endUnterminatedNotes, core/noteends.h).
 
 struct ImportTrackInfo {
     int smfTrack = -1; // chunk index

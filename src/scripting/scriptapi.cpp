@@ -3515,6 +3515,16 @@ void EditApi::renameTrack(int track, const QString &name)
     done();
 }
 
+int EditApi::endUnterminatedNotes()
+{
+    SongDocument *d = begin();
+    if (!d)
+        return 0;
+    const int ended = d->endUnterminatedNotes();
+    done();
+    return ended;
+}
+
 bool EditApi::transposeSelection(int dKey)
 {
     SongDocument *d = begin();

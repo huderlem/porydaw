@@ -350,8 +350,9 @@ class SongView : public QWidget
     // Editing is enabled while a document is attached (may be null).
     void setDocument(SongDocument *document);
     // A strip above the ruler for the owner's notice (the read-only banner
-    // of a song-bundle tab, a draft's banner). The view takes ownership;
-    // one banner at most. Deleting the banner removes it.
+    // of a song-bundle tab, a draft's banner, the unterminated-notes
+    // warning). The view takes ownership; banners stack, the latest on
+    // top. Deleting a banner removes it.
     void setTopBanner(QWidget *banner);
     SongDocument *document() const { return m_document; }
 
