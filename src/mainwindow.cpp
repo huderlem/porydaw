@@ -223,6 +223,7 @@ const QString kCountInBarsKey = QStringLiteral("countInBars");
 // first release stored percent of the VBlank window under the legacy key;
 // loadCpuBudgetCycles converts it once.
 const QString kCpuBudgetKey = QStringLiteral("engine/cpuBudgetCycles");
+const QString kChordAuditionKey = QStringLiteral("chordMarkerAudition");
 const QString kCpuBudgetLegacyPercentKey = QStringLiteral("engine/cpuBudgetPercent");
 // The CPU profile strip under the ruler (docs/cpu-meter/PLAN.md D3), on by
 // default: a thin band, it costs the roll little height.
@@ -1830,6 +1831,8 @@ SongSession *MainWindow::createSession()
     connect(s->view, &SongView::markersVisibilityRequested, m_markersAction, &QAction::setChecked);
     s->view->setCpuProfileVisible(m_cpuProfileAction->isChecked());
     s->view->setCpuBudgetCycles(m_cpuBudgetCycles);
+    s->view->setChordAuditionEnabled(m_chordAudition);
+    s->view->setChordAuditionMaxNotes(m_engineSettings.maxPcmChannels);
     connect(s->view, &SongView::cpuProfileVisibilityRequested, m_cpuProfileAction,
             &QAction::setChecked);
     connect(s->view, &SongView::muteMaskChanged, this, [this, s](uint32_t mask) {
@@ -3750,6 +3753,11 @@ void MainWindow::buildSettingsDialog()
     m_settingsDialog->audioPage()->setCountInBars(m_countInBars);
     m_cpuBudgetCycles = loadCpuBudgetCycles();
     m_settingsDialog->audioPage()->setCpuBudget(m_cpuBudgetCycles);
+    m_chordAudition =
+        QSettings().value(kChordAuditionKey, AudioSettingsPage::kChordAuditionDefault).toBool();
+    m_settingsDialog->audioPage()->setChordAudition(m_chordAudition);
+    for (const auto &session : m_sessions)
+        session->view->setChordAuditionEnabled(m_chordAudition);
     for (const auto &session : m_sessions)
         session->view->setCpuBudgetCycles(m_cpuBudgetCycles);
     {
@@ -3775,6 +3783,14 @@ void MainWindow::buildSettingsDialog()
                 m_countInBars = bars;
                 if (m_persistSession)
                     QSettings().setValue(kCountInBarsKey, bars);
+            });
+    connect(m_settingsDialog->audioPage(), &AudioSettingsPage::chordAuditionChanged, this,
+            [this](bool on) {
+                m_chordAudition = on;
+                if (m_persistSession)
+                    QSettings().setValue(kChordAuditionKey, on);
+                for (const auto &session : m_sessions)
+                    session->view->setChordAuditionEnabled(on);
             });
     // Only the readout's colour depends on it: the next status tick
     // recolours it.
@@ -3808,6 +3824,9 @@ void MainWindow::buildSettingsDialog()
     connect(m_engineApplyTimer, &QTimer::timeout, this, [this] {
         if (m_audioOk && m_active && m_audio.songLoaded())
             m_audio.updateSettings(songSettingsFor(*m_active));
+        // A chord marker's audition fits the new polyphony (M11).
+        for (const auto &session : m_sessions)
+            session->view->setChordAuditionMaxNotes(m_engineSettings.maxPcmChannels);
         disarmCpuPeak(); // the engine cleared its peak on a rate or mixer change
         // The mix rate, polyphony and mixer are the profile's too.
         for (const auto &session : m_sessions)

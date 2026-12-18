@@ -625,6 +625,12 @@ Theme derive(const QColor &primary, const QColor &accent)
     // edge's ink.
     theme.color(Role::song_view_key_chip) = windowBackground;
     theme.color(Role::song_view_key_chip_border) = disabledText;
+    // A chord band (M9): the plain band tinted toward the accent, kept
+    // readable under the window text; its glyph in the edge's muted ink.
+    theme.color(Role::song_view_marker_chord_band) =
+        keepSurfaceReadable(mixColors(theme.color(Role::song_view_marker_band), accent, 0.8),
+                            theme.color(Role::song_view_marker_band), windowText);
+    theme.color(Role::song_view_marker_chord_glyph) = disabledText;
     theme.color(Role::song_view_add_automation_lane_action) = disabledText;
 
     // The Sample Editor waveform is a one-pixel trace on the item surface, so

@@ -226,8 +226,21 @@ int runSettingsCheck(const QString &shotPath)
             dialog->findChild<QLabel *>(QStringLiteral("settingsCpuBudgetPercent"));
         auto *defaults =
             dialog->findChild<QPushButton *>(QStringLiteral("settingsAudioRestoreDefaults"));
-        if (check(output && polyphony && mixRate && hq && cpuBudget && cpuBudgetPercent && defaults,
+        auto *chordAudition =
+            dialog->findChild<QCheckBox *>(QStringLiteral("settingsChordAudition"));
+        if (check(output && polyphony && mixRate && hq && cpuBudget && cpuBudgetPercent &&
+                      defaults && chordAudition,
                   "Audio page controls not found")) {
+            // "Play chord markers on click" (docs/markers/PLAN.md M10): on
+            // by default, persisted as it changes, the window follows.
+            check(chordAudition->isChecked() && window.chordAuditionEnabled() &&
+                      !QSettings().contains(QStringLiteral("chordMarkerAudition")),
+                  "chord-marker audition is not on by default");
+            chordAudition->setChecked(false);
+            check(!window.chordAuditionEnabled() &&
+                      QSettings().contains(QStringLiteral("chordMarkerAudition")) &&
+                      !QSettings().value(QStringLiteral("chordMarkerAudition")).toBool(),
+                  "turning chord-marker audition off did not apply or persist");
             // The CPU budget (docs/cpu-meter/PLAN.md D1, amended
             // 2026-10-29): GBA cycles per frame, 1,000 to the whole frame
             // (280,896), default 60,000 on a fresh store, in steps of 1,000,
@@ -316,6 +329,9 @@ int runSettingsCheck(const QString &shotPath)
             }
 
             defaults->click();
+            check(chordAudition->isChecked() && window.chordAuditionEnabled() &&
+                      QSettings().value(QStringLiteral("chordMarkerAudition")).toBool(),
+                  "Restore Defaults did not turn chord-marker audition back on");
             const EngineSettings factory;
             check(output->value() == AudioSettingsPage::kOutputLevelDefault &&
                       window.audio().outputGain() == 1.0f,
@@ -357,8 +373,9 @@ int runSettingsCheck(const QString &shotPath)
             check(polyphony->value() == 3 && output->value() == 150,
                   "Enter in the polyphony spinbox triggered Restore Defaults");
             cpuBudget->setValue(70000);
-            // Leaves polyphony 3 and a 70,000-cycle CPU budget behind for
-            // the relaunch check.
+            chordAudition->setChecked(false);
+            // Leaves polyphony 3, a 70,000-cycle CPU budget and chord-marker
+            // audition off behind for the relaunch check.
         }
 
         // 5. Appearance page: the font choice lands and persists.
@@ -390,6 +407,10 @@ int runSettingsCheck(const QString &shotPath)
         auto *cpuBudget = dialog->findChild<QSpinBox *>(QStringLiteral("settingsCpuBudget"));
         check(cpuBudget && cpuBudget->value() == 70000 && window.cpuBudgetCycles() == 70000,
               "relaunch did not load the persisted CPU budget into the Audio page");
+        auto *chordAudition =
+            dialog->findChild<QCheckBox *>(QStringLiteral("settingsChordAudition"));
+        check(chordAudition && !chordAudition->isChecked() && !window.chordAuditionEnabled(),
+              "relaunch did not load chord-marker audition off");
         check(dialog->currentPage() == SettingsDialog::Page::Audio,
               "relaunch did not remember the last section");
     }

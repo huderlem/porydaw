@@ -189,6 +189,20 @@ AudioSettingsPage::AudioSettingsPage(int outputLevel, const EngineSettings &engi
                              "Record starts during playback."));
     metronomeForm->addRow(tr("Count-in when recording:"), m_countIn);
 
+    // Previews: what a click on a chord marker plays.
+    auto *previewGroup = new QGroupBox(tr("Previews"), this);
+    auto *previewForm = new QFormLayout(previewGroup);
+    previewForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_chordAudition = new QCheckBox(tr("Play chord markers on click"), this);
+    m_chordAudition->setObjectName(QStringLiteral("settingsChordAudition"));
+    m_chordAudition->setChecked(kChordAuditionDefault);
+    m_chordAudition->setToolTip(tr("Clicking a marker whose label is a chord (Am7, or a Roman "
+                                   "numeral like IV in a song with a key) plays the chord on the "
+                                   "selected track's instrument, for about a beat. Square, wave "
+                                   "and noise instruments play it as a quick arpeggio. Never "
+                                   "while recording."));
+    previewForm->addRow(QString(), m_chordAudition);
+
     // GBA engine: poryaaaa's global accuracy knobs (SPEC §7).
     auto *engineGroup = new QGroupBox(tr("GBA engine"), this);
     auto *engineForm = new QFormLayout(engineGroup);
@@ -274,6 +288,7 @@ AudioSettingsPage::AudioSettingsPage(int outputLevel, const EngineSettings &engi
     pageLayout->addWidget(outputGroup);
     pageLayout->addWidget(deviceGroup);
     pageLayout->addWidget(metronomeGroup);
+    pageLayout->addWidget(previewGroup);
     pageLayout->addWidget(engineGroup);
     pageLayout->addStretch(1);
     pageLayout->addLayout(buttonRow);
@@ -291,6 +306,10 @@ AudioSettingsPage::AudioSettingsPage(int outputLevel, const EngineSettings &engi
     connect(m_countIn, &QComboBox::currentIndexChanged, this, [this] {
         if (!m_loading)
             emit countInBarsChanged(countInBars());
+    });
+    connect(m_chordAudition, &QCheckBox::toggled, this, [this](bool on) {
+        if (!m_loading)
+            emit chordAuditionChanged(on);
     });
     connect(m_cpuBudget, &QSpinBox::valueChanged, this, [this](int cycles) {
         m_cpuBudgetPercent->setText(tr("%1% of the VBlank window").arg(cpuBudgetPercentOf(cycles)));
@@ -314,6 +333,7 @@ AudioSettingsPage::AudioSettingsPage(int outputLevel, const EngineSettings &engi
         setMetronomeVolume(kMetronomeVolumeDefault);
         setCountInBars(kCountInBarsDefault);
         setCpuBudget(kCpuBudgetDefault);
+        setChordAudition(kChordAuditionDefault);
         setEngineSettings(EngineSettings());
         setDeviceConfig(AudioDeviceConfig());
     });
@@ -360,6 +380,16 @@ int AudioSettingsPage::countInBars() const
 void AudioSettingsPage::setCountInBars(int bars)
 {
     m_countIn->setCurrentIndex(m_countIn->findData(std::clamp(bars, 0, kCountInBarsMax)));
+}
+
+bool AudioSettingsPage::chordAudition() const
+{
+    return m_chordAudition->isChecked();
+}
+
+void AudioSettingsPage::setChordAudition(bool on)
+{
+    m_chordAudition->setChecked(on);
 }
 
 int AudioSettingsPage::cpuBudget() const

@@ -184,6 +184,8 @@ qt_add_library(porydaw_app STATIC
     src/core/smf.h
     src/core/songdocument.cpp
     src/core/songdocument.h
+    src/core/chord.cpp
+    src/core/chord.h
     src/core/songkey.cpp
     src/core/songkey.h
     src/core/timelineplayer.cpp
@@ -387,6 +389,7 @@ qt_add_executable(porydaw
     src/cpucheck.cpp
     src/cpuprofilecheck.cpp
     src/markercheck.cpp
+    src/chordcheck.cpp
     src/primecheck.cpp
     src/xcmdcheck.cpp
     src/smfcheck.cpp

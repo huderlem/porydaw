@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QList>
 #include <QRectF>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "audio/midiroutes.h"
+#include "core/chord.h"
 #include "core/miditimeline.h"
 #include "core/ripplescope.h"
 #include "core/songdocument.h"
@@ -39,6 +41,7 @@ class QScrollArea;
 class QScrollBar;
 class QSplitter;
 class QStackedWidget;
+class QTimer;
 class QWheelEvent;
 struct CpuProfile;
 struct DocNote;
@@ -128,6 +131,17 @@ struct MarkerBand {
     QString text;         // the marker's full text
     QString label;        // the text as drawn, elided; empty = edge tick only
     QRectF labelRect;     // where label is drawn (empty when label is)
+    // A chord marker (M9, M19): the resolved chord, nullopt for a plain
+    // label (a numeral with no key in force is one). Chord bands paint in
+    // song_view_marker_chord_band with a note glyph (glyphRect, empty when
+    // there is no room) before the label.
+    std::optional<chord::Chord> chord;
+    // The derived text (M17, M19), never stored: a literal chord's numeral
+    // in the key in force ("i"), a numeral's chord name ("F"); empty
+    // without one (no key, N.C.). label carries it after " \u00B7 " when
+    // there is room; it is dropped before the text is elided.
+    QString derived;
+    QRectF glyphRect;
 };
 // A key change's chip in the marker strip (docs/markers/PLAN.md M16), laid
 // out with the bands (SongView::keyChips): it sits at the key's tick, a
@@ -350,6 +364,10 @@ class SongView : public QWidget
     // The strip's layout at the current zoom and scroll (see MarkerBand),
     // the dragged marker's live position included.
     std::vector<songview::MarkerBand> markerBands() const;
+    // The strip's tooltip for a hover at pos (strip coordinates): a chord
+    // band's chord, notes and numeral; a plain band's full label where it
+    // is elided.
+    QString markerToolTip(QPointF pos) const;
     // The tick the marker strip treats as the song end: the last region
     // runs to it.
     uint64_t markerSongEndTick() const;
@@ -412,6 +430,49 @@ class SongView : public QWidget
     // new key equal to the key already in force counts as no change); a
     // new key past the song end is refused with a status message.
     bool editKeyAt(uint64_t tick);
+
+    // Chord markers (docs/markers/PLAN.md M9, M17-M19): a marker whose label
+    // parses as a chord symbol, or as a Roman numeral where a key is in
+    // force (chord::parseLabel with keyAt(tick)). markerChord is the marker
+    // at tick's resolved chord (nullopt: no marker there, or a plain
+    // label); currentChord the current marker's (M7), announced by
+    // currentChordChanged when its value changes (another region, a rename,
+    // or a key change re-resolving a numeral).
+    std::optional<chord::Chord> markerChord(uint64_t tick) const;
+    std::optional<chord::Chord> currentChord() const { return m_currentChord; }
+    // M10: a click on a chord band plays the chord (auditionChordMarker).
+    // App-wide preference (Settings → Audio), mirrored into every tab; on
+    // by default.
+    void setChordAuditionEnabled(bool on);
+    bool chordAuditionEnabled() const { return m_chordAuditionOn; }
+    // M11: how many notes a chord audition may sound at once on a
+    // DirectSound voice, the engine's PCM channel count (Settings → Audio
+    // polyphony), clamped to 1..chord::kMaxVoicingNotes. Past it the
+    // voicing sheds tones (chord::voicing); a CGB arpeggio is unaffected.
+    void setChordAuditionMaxNotes(int notes);
+    int chordAuditionMaxNotes() const { return m_chordAudMaxNotes; }
+    // Harness only: stops the chord audition's clock (which decides
+    // whether a previous audition's note still sounds) at ms; negative
+    // runs it again.
+    void setChordAuditionClockForTest(qint64 ms) { m_chordAudClockForTest = ms; }
+    // Plays the chord marker at tick (M10, M11) on the selected track's
+    // voice at its VOL and PAN there, for about a beat (0.4-1.2 s) through
+    // auditionNoteTimed, cutting a chord audition still sounding (only its
+    // notes not yet run out get an early release). A voice
+    // that sounds one note at a time (a CGB channel) gets a fast upward
+    // arpeggio instead, timed here. Nothing for a plain label, N.C., an
+    // unused selected track, while a take records here (count-in
+    // included), or with the preference off. True when it played.
+    bool auditionChordMarker(uint64_t tick);
+    // Stops a running chord arpeggio (no more notes start; sounding ones
+    // run out on their own).
+    void cancelChordAudition();
+    // Whether a recording take (punch or overdub, its count-in included)
+    // is latched here (setPunchLatch / setOverdubLatch).
+    bool recordingTake() const
+    {
+        return m_overdubLatch || m_punchLatch.second > m_punchLatch.first;
+    }
 
     // Raw MIDI event list: an alternative to the piano roll in the same
     // screen space (the ruler, headers, and automation lanes stay). Per-song
@@ -1125,6 +1186,8 @@ class SongView : public QWidget
     // change to the same key, and edits that leave the key in force alone,
     // emit nothing.
     void currentKeyChanged();
+    // currentChord() changed value (or spelling): see markerChord.
+    void currentChordChanged();
     // Jump-from-context voice navigation: the main window raises the
     // voicegroup dock and selects this slot.
     void revealVoiceRequested(int program);
@@ -1186,6 +1249,10 @@ class SongView : public QWidget
     void updateCurrentMarker(bool force = false);
     // Recomputes currentKey(); emits currentKeyChanged when it changed.
     void updateCurrentKey();
+    // Recomputes currentChord(); emits currentChordChanged when it changed.
+    void updateCurrentChord();
+    // Starts the next pending arpeggio note (m_chordArpTimer).
+    void playNextChordArpNote();
     // Adds the empty lanes (and the take's lanes) the model lacks; true
     // when it added one.
     bool mergeEmptyLanes();
@@ -1266,8 +1333,33 @@ class SongView : public QWidget
     // The current marker's tick as last announced, -1 for none
     // (currentMarkerChanged fires when it moves, not when only the index does).
     int64_t m_currentMarkerTick = -1;
-    std::vector<DocKeySig> m_keys;       // the document's, refreshed with the markers
-    std::optional<SongKey> m_currentKey; // the key in force at markerPositionTick()
+    std::vector<DocKeySig> m_keys;              // the document's, refreshed with the markers
+    std::optional<SongKey> m_currentKey;        // the key in force at markerPositionTick()
+    std::optional<chord::Chord> m_currentChord; // the current marker's (currentChord)
+    bool m_chordAuditionOn = true;
+    int m_chordAudMaxNotes = chord::kMaxVoicingNotes;
+    // The chord audition sounding or arpeggiating: its track, the keys it
+    // started with when each runs out on its own (chordAuditionNowMs; the
+    // next audition releases only those still sounding), and an arpeggio's
+    // notes still to start, one per m_chordArpTimer tick.
+    struct ChordArpNote {
+        int key = 0;
+        quint32 samples = 0;
+    };
+    struct ChordAudKey {
+        int key = 0;
+        qint64 endMs = 0;
+    };
+    qint64 chordAuditionNowMs() const;
+    void startChordAudKey(int key, quint32 samples);
+    int m_chordAudTrack = -1;
+    std::vector<ChordAudKey> m_chordAudKeys;
+    QElapsedTimer m_chordAudClock;
+    qint64 m_chordAudClockForTest = -1;
+    std::vector<ChordArpNote> m_chordArpPending;
+    int m_chordAudVolume = -1;
+    int m_chordAudPan = 0;
+    QTimer *m_chordArpTimer = nullptr;
     std::shared_ptr<const CpuProfile> m_cpuProfile;
     bool m_cpuProfiling = false;
     int32_t m_cpuBudgetCycles = cpubudget::kDefault;

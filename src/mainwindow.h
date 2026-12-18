@@ -145,6 +145,9 @@ class MainWindow : public QMainWindow
     // value is just removed). Read at startup; --settingscheck too.
     static int32_t loadCpuBudgetCycles();
     int32_t cpuBudgetCycles() const { return m_cpuBudgetCycles; }
+    // Settings → Audio → "Play chord markers on click" (chordMarkerAudition,
+    // docs/markers/PLAN.md M10), mirrored into every tab's SongView.
+    bool chordAuditionEnabled() const { return m_chordAudition; }
     // CPU readout check (--cpucheck; cpucheck.cpp): the song engine's
     // published cost, the status-bar item, its colours against the budget
     // and its tooltip, while the song plays through the parked device.
@@ -962,6 +965,7 @@ class MainWindow : public QMainWindow
     QLabel *m_cpuValueLabel = nullptr;
     // Settings → Audio → CPU budget, in cycles per frame (D1).
     int32_t m_cpuBudgetCycles = cpubudget::kDefault;
+    bool m_chordAudition = true;
     // The CPU profile strip (View → CPU Profile) and its background render.
     QAction *m_cpuProfileAction = nullptr;
     CpuProfiler *m_cpuProfiler = nullptr;

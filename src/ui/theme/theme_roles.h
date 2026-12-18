@@ -211,6 +211,11 @@ enum class Role {
     // text is song_view_primary_text.
     song_view_key_chip,
     song_view_key_chip_border,
+    // A chord marker's band (docs/markers/PLAN.md M9): a tint standing off
+    // the plain band and the chrome, its label still song_view_primary_text;
+    // and the painted note glyph before the label.
+    song_view_marker_chord_band,
+    song_view_marker_chord_glyph,
     song_view_add_automation_lane_action,
 
     // Sample Editor waveform trace, painted on the item surface behind it.

@@ -122,12 +122,16 @@ enum class PresetColor {
     /// Sample Editor seam-end trace: the red domain color, kept legible on the
     /// seam inset's alternate surface.
     sample_seam_end_ink,
+    /// A chord marker's band in the marker strip: the plain band's step off
+    /// the chrome, tinted toward the accent hue so chord regions read apart
+    /// from section labels, with the window text still 4.5:1 on it.
+    marker_chord_band,
     /// Sentinel for the number of authored preset colors; not rendered.
     count,
 };
 
 inline constexpr auto presetColorCount = static_cast<std::size_t>(PresetColor::count);
-static_assert(presetColorCount == 44);
+static_assert(presetColorCount == 45);
 
 constexpr PresetColor presetColorFor(Role role);
 
@@ -333,6 +337,9 @@ inline constexpr auto rolePresetColors = std::array{
     PresetColor::control_pressed_background,
     PresetColor::window_background,
     PresetColor::secondary_text,
+    // A chord band is a tinted band; its note glyph takes the muted ink.
+    PresetColor::marker_chord_band,
+    PresetColor::secondary_text,
     PresetColor::secondary_text,
 
     PresetColor::sample_waveform_ink,
@@ -405,6 +412,7 @@ constexpr PresetColors makeVanilla()
     colors.color(PresetColor::sample_crop_handle) = "#92681F";
     colors.color(PresetColor::sample_loop_handle) = "#2A7292";
     colors.color(PresetColor::sample_seam_end_ink) = "#C54444";
+    colors.color(PresetColor::marker_chord_band) = "#C3D8D8";
     return colors;
 }
 
@@ -467,6 +475,7 @@ constexpr PresetColors makeDarkNeutralHigh()
     colors.color(PresetColor::sample_crop_handle) = "#E0A030";
     colors.color(PresetColor::sample_loop_handle) = "#4AB4E2";
     colors.color(PresetColor::sample_seam_end_ink) = "#F08D8D";
+    colors.color(PresetColor::marker_chord_band) = "#3C5559";
     return colors;
 }
 
@@ -526,6 +535,7 @@ constexpr PresetColors makeImmaterial()
     colors.color(PresetColor::sample_crop_handle) = "#E0A030";
     colors.color(PresetColor::sample_loop_handle) = "#40B0E0";
     colors.color(PresetColor::sample_seam_end_ink) = "#EF8585";
+    colors.color(PresetColor::marker_chord_band) = "#3C5660";
     return colors;
 }
 

@@ -42,6 +42,8 @@ class AudioSettingsPage : public QWidget
     // the caption beside the spin box and scripting's derived budgetPercent
     // (porydaw.audio.cpu()).
     static int cpuBudgetPercentOf(int cycles);
+    // A click on a chord marker plays the chord (docs/markers/PLAN.md M10).
+    static constexpr bool kChordAuditionDefault = true;
 
     AudioSettingsPage(int outputLevel, const EngineSettings &engine, QWidget *parent = nullptr);
 
@@ -53,6 +55,7 @@ class AudioSettingsPage : public QWidget
     int metronomeVolume() const;
     int countInBars() const;
     int cpuBudget() const;
+    bool chordAudition() const;
     EngineSettings engineSettings() const;
 
     // Programmatic loads (startup, Restore Defaults) go through these and
@@ -62,6 +65,7 @@ class AudioSettingsPage : public QWidget
     void setMetronomeVolume(int percent);
     void setCountInBars(int bars);
     void setCpuBudget(int cycles);
+    void setChordAudition(bool on);
     void setEngineSettings(const EngineSettings &settings);
     void setDeviceConfig(const AudioDeviceConfig &config);
     // What the device actually opened with, and why it differs from the
@@ -73,6 +77,7 @@ class AudioSettingsPage : public QWidget
     void metronomeVolumeChanged(int percent);
     void countInBarsChanged(int bars);
     void cpuBudgetChanged(int cycles);
+    void chordAuditionChanged(bool on);
     void engineSettingsChanged(const EngineSettings &settings);
     void deviceConfigChanged(const AudioDeviceConfig &config);
 
@@ -89,6 +94,7 @@ class AudioSettingsPage : public QWidget
     QSlider *m_metronomeSlider = nullptr;
     QLabel *m_metronomeValue = nullptr;
     QComboBox *m_countIn = nullptr;
+    QCheckBox *m_chordAudition = nullptr;
     QSpinBox *m_polyphony = nullptr;
     QComboBox *m_mixRate = nullptr;
     QCheckBox *m_hqMixer = nullptr;

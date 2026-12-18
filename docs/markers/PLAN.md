@@ -35,7 +35,7 @@ M1–M19 CONFIRMED by the user 2026-12-18 ("drive to completion").
 | M8 | Whole-song edits | Markers ripple with whole-song insert-space, delete-time and cut/paste exactly as loop markers and tempo events do. Track-scoped edits never move them. |
 | M9 | Chord detection | A marker is a **chord marker** when its whole label parses as a chord symbol (§3). No flag is stored: the label is the data, so chord markers survive other DAWs and hand edits. Chord bands get a distinct tint and a small note glyph. Known cost: a section named `A` or `B` reads as a chord; name it `A section` or `Part A` to avoid that. |
 | M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at that track's VOL and PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
-| M11 | Voicing | Root in MIDI 48–59, remaining chord tones stacked upward in close position, slash-bass note one octave below the root octave. No voice-leading between chords. |
+| M11 | Voicing | Root in MIDI 48–59, remaining chord tones stacked upward in close position (each pitch class once), slash-bass note one octave below the root octave. No voice-leading between chords. At most the engine's PCM channel count on a DirectSound voice (1–6; a CGB arpeggio up to 6): over that, tones go in order — one the slash bass doubles, the perfect 5th, natural 11th, natural 9th, the root under a slash bass, natural 13th, altered tensions, 6th/7th, altered 5th, 3rd/sus, root — the bass last of all. |
 | M12 | Chord-tone guide | While a chord region is current (M7), the roll's key column marks that chord's pitch classes (a dot per key, root emphasized). View → Chord Guide toggles it (default on). The grid rows are not tinted in the first cut. |
 | M13 | Name from selection | "Add marker from selection" (roll context menu + command `markers.addFromSelection`): places a marker at the selection's start with the label prefilled from the selected notes' pitch classes (lowest note decides root/slash bass). Falls back to an empty label when nothing matches. |
 | M14 | Scripting | `porydaw.song.markers` → `[{tick, text, chord}]` where `chord` is `null` or `{root, bass, quality, pitchClasses, keys}`; `porydaw.edit.addMarker(tick, text)`, `removeMarker(tick)`; `porydaw.music.parseChord(text)`. Lets a plugin (an arpeggiator, a chord stamper) follow the progression. |
@@ -113,6 +113,29 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
    arpeggio (M10, M11), the Audio setting. Checks: parser tables (accepts,
    rejects, numerals in major and minor keys), voicing table, audition
    events emitted on the live engine for a poly and a CGB voice.
+   As built: the parser is `src/core/chord.h` (`chord::parseChord`,
+   `parseNumeral`, `parseLabel`, `chordName`, `numeralName`, `spell`,
+   `toneNames`, `voicing`); `--chordcheck` holds its tables. Deviations:
+   half-diminished displays as `ø7` (`iiø7`, `ø` is Latin-1 0xF8, so storable;
+   `ii7b5` is accepted too, and after a lower-case numeral a redundant
+   `m`/`min`/`mi`/`-` before a number is ignored: `iim7b5`, `vim7`; never after an
+   upper-case one, `Im7` is refused); literal chords take `mi` and `-` for minor
+   (`Cmi7`, `C-7`), and `M` only before 7/9/11/13 (`CM7`; a bare `CM`, like "AM"
+   or "FM", is a plain label, `Cmaj` is C); with a key, any short label that is a
+   numeral (`I`, `V`, `vi`, `io`) becomes a chord; in minor keys the unaltered
+   numerals are natural-minor degrees, so `vii°` in A minor is Gdim and the
+   leading-tone chord is `#vii°`; a numeral's slash bass is a note
+   name (`I/E`), never a numeral (that would read as a secondary dominant);
+   out-of-key notes spell as their numeral does, so a sharp key can show a flat
+   (D major `bVI` = Bb), with the flat/sharp side of the key only as a fallback
+   (double accidentals, or E#/B#/Cb/Fb the scale lacks: Bb minor `bII` = B).
+   Figured-bass inversions are not read (`I6` is the added-sixth chord). A
+   mono (CGB) voice is detected per chord key (a keysplit can mix). The audition
+   plays during playback, like every other preview, and on locked songs. Review
+   fixes: a DirectSound chord fits the engine's PCM channel count (M11 order
+   above) so channel stealing never drops a tone; the next audition releases
+   only notes still inside their length (a run-out key may be held on the
+   keyboard).
 5. **Chord and scale guide.** Key-column marks for the current chord
    region and the key's scale tones, View toggle (M12, M19).
 6. **Name from selection + scripting.** M13 detection (reusing the §3

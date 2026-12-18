@@ -95,6 +95,64 @@ offered both ways, so the key reads the way you think of it. Keys are saved in t
 they never change how the song sounds in-game. Like markers, they move with
 whole-song time inserts and removals, and can't go past the end of the song.
 
+### Chord markers
+
+A marker named after a chord, like `Am`, `F#m7`, `Cmaj7`, `G7sus4`, `C/E` or
+`N.C.` (no chord), is a **chord marker**. It gets a tinted band and a small note
+before its name. The whole name must be the chord: "Am7 (x2)" or "Bridge" are
+ordinary markers. A lone letter A to G counts as a chord too, so name a section
+"Part A" rather than "A".
+
+Chord names you can use: a root `A`–`G` with `#` or `b`, then `m` (or `min`, `mi`,
+`-`), `maj`, `dim` (or `°`), `aug` (or `+`), `ø`, `sus2`, `sus4`; numbers `5`, `6`,
+`7`, `9`, `11`, `13`, `6/9`; and `b5`, `#5`, `b9`, `#9`, `#11`, `b13`, `add9`,
+`add11`, also in parentheses (`C7(b9)`). A slash and a note name sets the bass
+(`C/E`). `M` works for major sevenths (`CM7`, `CM9`), but not on its own: `CM`, like
+"AM" or "FM", is an ordinary marker. Write `C` or `Cmaj` instead.
+
+When the song has a key, a chord marker also shows its Roman numeral: `Am · i` in A
+minor, `G7 · V7` in C major. You can also name a marker with a numeral, like `IV`,
+`V7`, `ii7`, `bVII` or `vii°` (type `o` for `°`); it then shows the chord it stands
+for, like `IV · F` in C major, and follows the key if you change it. Lower case
+already means minor, so `iim7` is the same as `ii7`. Without a key, a numeral is an
+ordinary marker. Once the song has a key, any short marker name that happens to be
+a numeral becomes a chord too: `I`, `V`, `vi`, `io` and so on. Name sections
+"Part I" or "Intro" rather than "I".
+
+In minor keys the numerals follow the natural minor scale, so the chords
+written without `b` or `#` are the ones built on its notes. In A minor:
+
+| Numeral | Chord |
+|---|---|
+| `i` | Am |
+| `ii°` | Bdim |
+| `III` (or `bIII`) | C |
+| `iv` | Dm |
+| `v` / `V` | Em / E |
+| `VI` (or `bVI`) | F |
+| `VII` (or `bVII`) | G |
+| `vii°` | Gdim |
+| `#vii°` | G#dim (the leading-tone chord) |
+| `#vi°` | F#dim |
+| `bII` | Bb |
+
+So the leading-tone diminished chord is written `#vii°`; a plain `vii°` is
+built on G.
+
+A numeral after the slash (`V/V`) isn't supported; use a note name for the bass,
+like `I/E`. Chord names are spelled the way the key and the numeral suggest: in D
+major `bVI` is Bb, not A#, and `#IV` is G#. The ` · ` part is only shown, never
+saved in the marker. Hover over a chord marker to see its notes and numeral.
+
+Clicking a chord marker also plays the chord, for about a beat, on the selected
+track's instrument. Square, wave and noise instruments can only play one note at a
+time, so they play it as a quick arpeggio. Other instruments play the notes
+together, up to the polyphony set in `Edit -> Settings -> Audio`; a big chord
+like a 13th leaves out its 5th and then its upper notes to fit, keeping the
+bass, 3rd and 7th longest. It also works during playback, but
+never while recording. Turn it off with `Edit -> Settings -> Audio -> Play chord
+markers on click`.
+
 ## The transport bar
 
 <!-- TODO: Play/pause/stop, Record (only shown while a MIDI keyboard is

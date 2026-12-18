@@ -8606,6 +8606,45 @@ bool markerRegionHolds(uint64_t tick, uint64_t end, uint64_t at)
     return at >= tick && (at < end || at == tick);
 }
 
+// A chord band's note glyph (M9): painted, not a font glyph, so every
+// platform and font shows the same eighth note.
+qreal noteGlyphWidth(const QFontMetricsF &fm)
+{
+    return std::round(fm.height() * 0.5);
+}
+
+void drawNoteGlyph(QPainter &p, const QRectF &rect, const QColor &ink)
+{
+    const qreal h = std::min(rect.height() * 0.62, rect.width() * 1.8);
+    const qreal bottom = rect.center().y() + h / 2;
+    const qreal top = bottom - h;
+    const qreal headW = std::min(rect.width() * 0.72, h * 0.5);
+    const qreal headH = headW * 0.72;
+    const qreal stemW = std::max(qreal(1), h * 0.09);
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(ink);
+    // The head, tilted like engraved note heads.
+    p.save();
+    p.translate(rect.left() + headW / 2, bottom - headH / 2);
+    p.rotate(-20);
+    p.drawEllipse(QRectF(-headW / 2, -headH / 2, headW, headH));
+    p.restore();
+    // The stem off the head's right side, and the flag off its top.
+    const qreal stemX = rect.left() + headW - stemW;
+    p.drawRect(QRectF(stemX, top, stemW, bottom - headH / 2 - top));
+    QPainterPath flag;
+    flag.moveTo(stemX + stemW, top);
+    flag.cubicTo(stemX + stemW, top + h * 0.2, stemX + stemW + h * 0.32, top + h * 0.26,
+                 stemX + stemW + h * 0.2, top + h * 0.5);
+    flag.cubicTo(stemX + stemW + h * 0.24, top + h * 0.3, stemX + stemW, top + h * 0.3,
+                 stemX + stemW, top + h * 0.28);
+    flag.closeSubpath();
+    p.drawPath(flag);
+    p.restore();
+}
+
 } // namespace
 
 // The song's markers (docs/markers/PLAN.md M4, M5) as labelled regions in a
@@ -8787,6 +8826,16 @@ class MarkerStrip : public TimelineSurface
             band.x0 = m_sv->displayX(double(band.tick), kGutterW, dpr);
             band.x1 = m_sv->displayX(double(band.endTick), kGutterW, dpr);
             band.text = marks[i].second;
+            // M9 / M19: a chord marker, resolved in the key in force at its
+            // (live) tick, and its derived numeral or chord name (M17).
+            const std::optional<SongKey> key = m_sv->keyAt(band.tick);
+            band.chord = chord::parseLabel(band.text, key);
+            if (band.chord && !band.chord->noChord) {
+                if (band.chord->numeral)
+                    band.derived = chord::chordName(*band.chord);
+                else if (key)
+                    band.derived = chord::numeralName(*band.chord, *key);
+            }
             out.push_back(band);
             // Off-screen bands keep their edges but skip the text work.
             if ((!last && band.x1 <= kGutterW) || band.x0 >= width())
@@ -8814,12 +8863,31 @@ class MarkerStrip : public TimelineSurface
                 if (c.unicode() < 0x20 || (c.unicode() >= 0x7F && c.unicode() < 0xA0))
                     c = QLatin1Char(' '); // a foreign file's control bytes
             }
-            if (!shown.isEmpty() &&
-                right - left >= fm.horizontalAdvance(shown.left(1) + ellipsis)) {
-                const QString elided = fm.elidedText(shown, Qt::ElideRight, right - left);
-                if (!elided.isEmpty() && elided != ellipsis) {
-                    laid.label = elided;
-                    laid.labelRect = QRectF(left, 0, fm.horizontalAdvance(elided), height());
+            const qreal firstLetter = fm.horizontalAdvance(shown.left(1) + ellipsis);
+            // A chord band's note glyph leads its label, when the label
+            // still has room for a letter after it.
+            if (laid.chord) {
+                const qreal glyphW = noteGlyphWidth(fm);
+                const qreal gap = inset / 2;
+                if (right - left >= glyphW + gap + firstLetter) {
+                    laid.glyphRect = QRectF(left, 0, glyphW,
+                                            height() - lyt::singlePixel()); // above the bottom line
+                    left += glyphW + gap;
+                }
+            }
+            if (!shown.isEmpty() && right - left >= firstLetter) {
+                // The derived suffix goes before the label is elided.
+                const QString full = laid.derived.isEmpty()
+                                         ? shown
+                                         : shown + QStringLiteral(" \u00B7 ") + laid.derived;
+                QString text;
+                if (fm.horizontalAdvance(full) <= right - left)
+                    text = full;
+                else
+                    text = fm.elidedText(shown, Qt::ElideRight, right - left);
+                if (!text.isEmpty() && text != ellipsis) {
+                    laid.label = text;
+                    laid.labelRect = QRectF(left, 0, fm.horizontalAdvance(text), height());
                 }
             }
         }
@@ -8928,9 +8996,11 @@ class MarkerStrip : public TimelineSurface
         const std::vector<MarkerBand> layout = bands();
         const qreal bandBottom = height() - px;
         const QColor bandFill = themes::color(themes::Role::song_view_marker_band);
+        const QColor chordFill = themes::color(themes::Role::song_view_marker_chord_band);
         for (const MarkerBand &band : layout) {
             if (band.x1 > band.x0)
-                p.fillRect(QRectF(band.x0, 0, band.x1 - band.x0, bandBottom), bandFill);
+                p.fillRect(QRectF(band.x0, 0, band.x1 - band.x0, bandBottom),
+                           band.chord ? chordFill : bandFill);
         }
         // The current band (M7): a stripe along its foot. From the layout,
         // so a dragged marker's live region is the one judged.
@@ -8987,6 +9057,11 @@ class MarkerStrip : public TimelineSurface
             p.setPen(pen);
             const qreal x = m_sv->displayX(double(m_editTick), kGutterW, dpr);
             p.drawLine(QLineF(x, 0, x, bandBottom));
+        }
+        const QColor glyphInk = themes::color(themes::Role::song_view_marker_chord_glyph);
+        for (const MarkerBand &band : layout) {
+            if (!band.glyphRect.isEmpty())
+                drawNoteGlyph(p, band.glyphRect, glyphInk);
         }
         p.setFont(labelFont());
         p.setPen(themes::color(themes::Role::song_view_primary_text));
@@ -9401,11 +9476,47 @@ class MarkerStrip : public TimelineSurface
         const int band = bandAt(layout, pos);
         if (band < 0)
             return QString();
-        // The full name where the strip could not show it.
         const MarkerBand &b = layout[size_t(band)];
+        if (b.chord)
+            return chordToolTip(b);
+        // The full name where the strip could not show it.
         return b.label == b.text ? QString() : b.text;
     }
 
+    // A chord band's tooltip: the full label where it is elided, the chord
+    // and its notes, its numeral in the key in force, and the click hint.
+    QString chordToolTip(const MarkerBand &b) const
+    {
+        QStringList lines;
+        const QString full =
+            b.derived.isEmpty() ? b.text : b.text + QStringLiteral(" \u00B7 ") + b.derived;
+        if (b.label != full)
+            lines << b.text;
+        const chord::Chord &c = *b.chord;
+        if (c.noChord) {
+            lines << SongView::tr("No chord");
+            return lines.join(QLatin1Char('\n'));
+        }
+        const std::optional<SongKey> key = m_sv->keyAt(b.tick);
+        QStringList notes;
+        for (const chord::SpelledNote &note : chord::toneNames(c, key))
+            notes << note.name();
+        QString tones = notes.join(QLatin1Char(' '));
+        if (c.bass >= 0)
+            tones = SongView::tr("%1 over %2").arg(tones, c.bassName.name());
+        lines << SongView::tr("Chord %1: %2").arg(chord::chordName(c), tones);
+        if (key)
+            lines << SongView::tr("%1 in %2").arg(chord::numeralName(c, *key), key->name());
+        if (m_sv->chordAuditionEnabled())
+            lines << SongView::tr("Click to hear it on the selected track");
+        return lines.join(QLatin1Char('\n'));
+    }
+
+  public:
+    // SongView::markerToolTip: the tooltip a hover at pos shows.
+    QString toolTipFor(QPointF pos) const { return toolTipAt(bands(), pos); }
+
+  private:
     void focusMarker(uint64_t tick)
     {
         m_focusTick = tick;
@@ -10218,6 +10329,12 @@ SongView::SongView(QWidget *parent) : QWidget(parent)
     vbox->addWidget(m_ruler);
     m_markerStrip = new MarkerStrip(this); // View → Markers is on by default
     vbox->addWidget(m_markerStrip);
+    // A chord marker's arpeggio (M10): one note per tick, owned by the view
+    // so it dies with it.
+    m_chordArpTimer = new QTimer(this);
+    m_chordArpTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_chordArpTimer, &QTimer::timeout, this, &SongView::playNextChordArpNote);
+    m_chordAudClock.start();
     m_cpuStrip = new CpuProfileStrip(this);
     m_cpuStrip->hide(); // View → CPU Profile is off by default
     vbox->addWidget(m_cpuStrip);
@@ -10339,6 +10456,7 @@ void SongView::refocusAfterDeadClick(QWidget *clicked)
 
 void SongView::setSong(const MidiTimeline *timeline, const LoadedVoiceGroup *voicegroup)
 {
+    cancelChordAudition(); // its notes are the old song's
     m_timeline = timeline;
     m_voicegroup = voicegroup;
     m_model = timeline ? buildSongViewModel(*timeline) : SongViewModel();
@@ -10462,8 +10580,10 @@ void SongView::setDocument(SongDocument *document)
             connect(document, &SongDocument::tracksRemapped, this, &SongView::onTracksRemapped);
         }
     }
-    if (m_document != document)
+    if (m_document != document) {
         m_markerStrip->songChanged(); // an open editor or drag was the old document's
+        cancelChordAudition();
+    }
     m_document = document;
     m_selection.clear();
     refreshMarkers();
@@ -10603,6 +10723,9 @@ void SongView::updateCurrentMarker(bool force)
         }
     }
     m_currentMarker = current; // the index may move with the same marker
+    // Before the early return: a key edit can re-resolve the current
+    // numeral marker without moving it.
+    updateCurrentChord();
     // Identity is the tick: a rename or any other marker edit is a list
     // change, which forces.
     const int64_t tick = current >= 0 ? int64_t(m_markers[size_t(current)].tick) : -1;
@@ -10625,6 +10748,163 @@ void SongView::markerRegionClicked(uint64_t tick)
     if (!m_timeline)
         return;
     commitEditCursor(tick);
+    auditionChordMarker(tick); // M10: a chord band also plays its chord
+}
+
+std::optional<chord::Chord> SongView::markerChord(uint64_t tick) const
+{
+    const auto it =
+        std::lower_bound(m_markers.begin(), m_markers.end(), tick,
+                         [](const DocMarker &marker, uint64_t t) { return marker.tick < t; });
+    if (it == m_markers.end() || it->tick != tick)
+        return std::nullopt;
+    return chord::parseLabel(it->text, keyAt(tick));
+}
+
+void SongView::updateCurrentChord()
+{
+    std::optional<chord::Chord> now;
+    if (const DocMarker *marker = currentMarker())
+        now = chord::parseLabel(marker->text, keyAt(marker->tick));
+    // A respelling (the same numeral under an enharmonic key) is a change
+    // too: what a chord-aware display shows.
+    const bool same =
+        now.has_value() == m_currentChord.has_value() &&
+        (!now || (*now == *m_currentChord && now->noChord == m_currentChord->noChord &&
+                  chord::chordName(*now) == chord::chordName(*m_currentChord)));
+    if (same)
+        return;
+    m_currentChord = std::move(now);
+    emit currentChordChanged();
+}
+
+namespace {
+
+// docs/markers/PLAN.md M10.
+constexpr int kChordAuditionVelocity = 100;
+constexpr double kChordAuditionMinSeconds = 0.4;
+constexpr double kChordAuditionMaxSeconds = 1.2;
+constexpr int kChordArpStepMs = 80; // a mono voice's arpeggio, per note
+
+} // namespace
+
+void SongView::setChordAuditionEnabled(bool on)
+{
+    if (m_chordAuditionOn == on)
+        return;
+    m_chordAuditionOn = on;
+    if (!on)
+        cancelChordAudition();
+}
+
+void SongView::setChordAuditionMaxNotes(int notes)
+{
+    m_chordAudMaxNotes = std::clamp(notes, 1, chord::kMaxVoicingNotes);
+}
+
+qint64 SongView::chordAuditionNowMs() const
+{
+    return m_chordAudClockForTest >= 0 ? m_chordAudClockForTest : m_chordAudClock.elapsed();
+}
+
+void SongView::startChordAudKey(int key, quint32 samples)
+{
+    const double rate = m_timeline ? m_timeline->sampleRate : 0.0;
+    const qint64 ms = rate > 0 ? qint64(std::ceil(samples * 1000.0 / rate)) : 0;
+    m_chordAudKeys.push_back({key, chordAuditionNowMs() + ms});
+    emit auditionNoteTimed(m_chordAudTrack, key, kChordAuditionVelocity, samples, m_chordAudVolume,
+                           m_chordAudPan);
+}
+
+void SongView::cancelChordAudition()
+{
+    if (m_chordArpTimer)
+        m_chordArpTimer->stop();
+    m_chordArpPending.clear();
+    m_chordAudKeys.clear();
+}
+
+bool SongView::auditionChordMarker(uint64_t tick)
+{
+    if (!m_timeline || !m_chordAuditionOn || recordingTake())
+        return false;
+    const std::optional<chord::Chord> chordHere = markerChord(tick);
+    if (!chordHere || chordHere->noChord)
+        return false;
+    const int track = m_selectedTrack;
+    if (track < 0 || track >= 16 || !m_timeline->tracks[track].used)
+        return false;
+    // A CGB channel sounds one note at a time: arpeggiate when any of the
+    // chord's keys would land on one (a keysplit resolves per key). The
+    // full voicing decides it; a DirectSound chord then fits the engine's
+    // PCM channels (M11), an arpeggio needs only one.
+    const VoiceContext context = voiceContext(tick);
+    bool mono = false;
+    for (const int key : chord::voicing(*chordHere)) {
+        if (VelocityMap::resolve(context.voice, uint8_t(key), context.trackVolume, context.trackPan)
+                .isPsg())
+            mono = true;
+    }
+    const std::vector<int> keys =
+        chord::voicing(*chordHere, mono ? chord::kMaxVoicingNotes : m_chordAudMaxNotes);
+    if (keys.empty())
+        return false;
+    // About a beat at the tempo in force at the marker.
+    const double rate = m_timeline->sampleRate;
+    if (rate <= 0)
+        return false;
+    const uint64_t beatSamples =
+        m_timeline->sampleForTick(tick + songTicksPerBeat()) - m_timeline->sampleForTick(tick);
+    const double seconds =
+        std::clamp(double(beatSamples) / rate, kChordAuditionMinSeconds, kChordAuditionMaxSeconds);
+    const quint32 total = quint32(std::llround(seconds * rate));
+
+    // The next audition cuts this one: an arpeggio stops, the notes it
+    // started that still sound are released early. One already run out
+    // is left alone: its key may be held on the keyboard by now.
+    const std::vector<ChordAudKey> started = m_chordAudKeys;
+    cancelChordAudition();
+    const qint64 now = chordAuditionNowMs();
+    for (const ChordAudKey &k : started) {
+        if (k.endMs > now)
+            emit auditionNoteTimed(m_chordAudTrack, k.key, 0, 0, -1, M4A_AUDITION_PAN_NONE);
+    }
+
+    m_chordAudTrack = track;
+    m_chordAudVolume = auditionVolume(track, tick);
+    m_chordAudPan = auditionPan(track, tick);
+    if (!mono) {
+        for (const int key : keys)
+            startChordAudKey(key, total);
+        return true;
+    }
+    // Upward, each note ~80 ms (less when that would overrun the length),
+    // the last one ringing to the end.
+    const int n = int(keys.size());
+    const int stepMs = std::min(kChordArpStepMs, int(seconds * 1000.0 / n));
+    const quint32 step = quint32(std::llround(stepMs / 1000.0 * rate));
+    for (int i = 0; i < n; i++) {
+        const quint32 samples = i + 1 < n ? step : total - quint32(n - 1) * step;
+        m_chordArpPending.push_back({keys[size_t(i)], samples});
+    }
+    m_chordArpTimer->setInterval(stepMs);
+    playNextChordArpNote();
+    if (!m_chordArpPending.empty())
+        m_chordArpTimer->start();
+    return true;
+}
+
+void SongView::playNextChordArpNote()
+{
+    if (m_chordArpPending.empty()) {
+        m_chordArpTimer->stop();
+        return;
+    }
+    const ChordArpNote note = m_chordArpPending.front();
+    m_chordArpPending.erase(m_chordArpPending.begin());
+    if (m_chordArpPending.empty())
+        m_chordArpTimer->stop();
+    startChordAudKey(note.key, note.samples);
 }
 
 bool SongView::goToPreviousMarker()
@@ -10696,6 +10976,11 @@ void SongView::setMarkersVisible(bool visible)
 std::vector<songview::MarkerBand> SongView::markerBands() const
 {
     return m_markerStrip->bands();
+}
+
+QString SongView::markerToolTip(QPointF pos) const
+{
+    return m_markerStrip->toolTipFor(pos);
 }
 
 std::vector<songview::KeyChip> SongView::keyChips() const
@@ -11340,6 +11625,8 @@ void SongView::setPunchLatch(uint64_t in, uint64_t out)
     const std::pair<uint64_t, uint64_t> latch{in, std::max(in, out)};
     if (latch == m_punchLatch)
         return;
+    if (latch.second > latch.first)
+        cancelChordAudition(); // a take starts: no arpeggio runs into it
     m_punchLatch = latch;
     m_ruler->update();
 }
@@ -11349,6 +11636,7 @@ void SongView::setOverdubLatch()
     setPunchLatch(0, 0);
     if (m_overdubLatch)
         return;
+    cancelChordAudition(); // a take starts: no arpeggio runs into it
     m_overdubLatch = true;
     m_ruler->update();
 }

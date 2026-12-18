@@ -146,12 +146,16 @@ int runCpuCheck(const QString &projectRoot, const QString &songLabel);
 // step 7): the background render, its triggers, the strip and its toggle.
 // Redirects QSettings itself.
 int runCpuProfileCheck(const QString &projectRoot, const QString &songLabel);
-// markercheck.cpp; the marker strip (docs/markers/PLAN.md steps 1-3): marker
+// markercheck.cpp; the marker strip (docs/markers/PLAN.md steps 1-4): marker
 // and key reading, edits, undo, text rules and ripples in the document, the
 // strip and its key chips driven offscreen, View → Markers, Song Settings'
 // Key row. Writes the song's .mid into the
 // project: scratch copy only. Redirects QSettings itself.
 int runMarkerCheck(const QString &projectRoot, const QString &songLabel);
+// chordcheck.cpp; chord symbols and Roman numerals (docs/markers/PLAN.md §3,
+// step 4): parsing, numeral derivation, key-aware spelling, voicing
+// (self-contained, no project needed).
+int runChordCheck();
 
 int main(int argc, char *argv[])
 {
@@ -226,6 +230,8 @@ int main(int argc, char *argv[])
         return runDraftCheck(args[draftCheck + 1]);
     if (args.contains(QStringLiteral("--loopcheck")))
         return runLoopCheck();
+    if (args.contains(QStringLiteral("--chordcheck")))
+        return runChordCheck();
     const int polyCheck = args.indexOf(QStringLiteral("--polycheck"));
     if (polyCheck >= 0) {
         const QString path = polyCheck + 1 < args.size() ? args[polyCheck + 1] : QString();

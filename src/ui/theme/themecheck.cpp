@@ -403,6 +403,37 @@ void checkDerivedThemes(Reporter &reporter)
                    "a dark derived key chip is lost or unreadable");
     keyChipLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
                    "a light derived key chip is lost or unreadable");
+    // A chord band (M9): it stands off the chrome like any band, reads
+    // apart from the plain band (an OKLab step, hue included), keeps its
+    // label 4.5:1, and its note glyph stands off it.
+    auto chordBandLegible = [&](const themes::Theme &theme, const char *what) {
+        const auto chrome = theme.color(themes::Role::song_view_timeline_chrome_background);
+        const auto band = theme.color(themes::Role::song_view_marker_band);
+        const auto chordBand = theme.color(themes::Role::song_view_marker_chord_band);
+        const auto glyph = theme.color(themes::Role::song_view_marker_chord_glyph);
+        const auto text = theme.color(themes::Role::song_view_primary_text);
+        const auto p = themes::oklabFromColor(band);
+        const auto q = themes::oklabFromColor(chordBand);
+        const double apart = std::sqrt((p.lightness - q.lightness) * (p.lightness - q.lightness) +
+                                       (p.a - q.a) * (p.a - q.a) + (p.b - q.b) * (p.b - q.b));
+        const bool ok = themes::contrastRatio(chordBand, chrome) >= 1.08 && apart >= 0.03 &&
+                        themes::contrastRatio(text, chordBand) >= 4.5 &&
+                        themes::contrastRatio(glyph, chordBand) >= 3.0;
+        if (!ok)
+            std::fprintf(
+                stderr, "  chord/chrome %.2f apart %.3f text/chord %.2f glyph/chord %.2f\n",
+                themes::contrastRatio(chordBand, chrome), apart,
+                themes::contrastRatio(text, chordBand), themes::contrastRatio(glyph, chordBand));
+        reporter.check(ok, what);
+    };
+    chordBandLegible(themes::vanilla(), "a Vanilla chord band is lost or unreadable");
+    chordBandLegible(themes::darkNeutralHigh(),
+                     "a Dark Neutral High chord band is lost or unreadable");
+    chordBandLegible(themes::immaterial(), "an Immaterial chord band is lost or unreadable");
+    chordBandLegible(themes::derive(QColor("#2B2D31"), QColor("#66CCFF")),
+                     "a dark derived chord band is lost or unreadable");
+    chordBandLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
+                     "a light derived chord band is lost or unreadable");
     // The CPU dock: its status inks read on the window and on the status
     // bar's value field, the history's line on the chart's recessed
     // surface, and the track and the card stand apart from the window.

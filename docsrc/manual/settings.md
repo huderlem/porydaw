@@ -21,6 +21,10 @@ bars before the range, no clicks) — see
 [MIDI Keyboard](midi-keyboard.md#punch-recording).
 Restore Defaults. -->
 
+**Play chord markers on click** (under Previews, on by default): clicking a chord
+marker plays its chord on the selected track's instrument. See
+[Chord markers](main-window.md#chord-markers).
+
 ## MIDI
 
 <!-- TODO: The MIDI keyboard settings: the input port list (checkbox per

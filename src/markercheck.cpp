@@ -29,15 +29,18 @@
 #include <memory>
 #include <tuple>
 
+#include "core/chord.h"
 #include "core/miditimeline.h"
 #include "core/songdocument.h"
 #include "mainwindow.h"
 #include "project/decompproject.h"
 #include "songsession.h"
+#include "ui/audiosettingspage.h"
 #include "ui/keyboardshortcutspage.h"
 #include "ui/keymap.h"
 #include "ui/keypickerdialog.h"
 #include "ui/layout.h"
+#include "ui/settingsdialog.h"
 #include "ui/songsettingsdialog.h"
 #include "ui/songview.h"
 #include "ui/theme/themeruntime.h"
@@ -130,6 +133,23 @@
 // opening the picker, currentKey / currentKeyChanged (only when the key in
 // force changes), refusal past the song end, and a locked song offering no
 // key edits.
+//
+// Chords (step 4, M9-M11, M17-M19), in a standalone SongView: a literal
+// chord marker is a tinted band with a painted note glyph and no suffix
+// without a key; a numeral is a plain label until a key is in force, then a
+// chord band showing its chord ("IV · D", "IV · Bb" in F major) while the
+// literal shows its numeral ("Am7 · i7"); N.C. is tinted with no numeral;
+// key edits, their undo and redo re-resolve the bands and currentChord
+// (announced once per change, also for a rename of the current marker);
+// tooltips; a band click places the cursor and plays the voicing for a beat
+// at the track's VOL and PAN, the next click releases it first; nothing for
+// N.C., plain labels, unresolved numerals, the preference off or a latched
+// take; it plays during playback and on a locked song; zooming out drops the
+// suffix, then elides, then drops the label. In the window, on the live
+// engine: a DirectSound track sounds the chord, a CGB track one note at a
+// time upward within the chord's length; the Audio page's preference reaches
+// the view; a song swap, a document reset and the view's destruction stop an
+// arpeggio mid-way.
 //
 // Window: View → Markers is on by default, hides and shows the strip,
 // persists, and the strip's own Hide unchecks it. Song Settings' Key row
@@ -2703,6 +2723,411 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
     }
 }
 
+// ------------------------------------------------------------ chord bands
+
+// One auditionNoteTimed emission.
+struct Emitted {
+    int track;
+    int key;
+    int velocity;
+    quint32 samples;
+    int volume;
+    int pan;
+    qint64 ms; // since the recorder started
+};
+
+// Records a view's auditionNoteTimed emissions while alive.
+class EmitRecorder
+{
+  public:
+    explicit EmitRecorder(SongView *view)
+    {
+        m_clock.start();
+        m_conn = QObject::connect(
+            view, &SongView::auditionNoteTimed, view,
+            [this](int track, int key, int velocity, quint32 samples, int volume, int pan) {
+                list.push_back({track, key, velocity, samples, volume, pan, m_clock.elapsed()});
+            });
+    }
+    ~EmitRecorder() { QObject::disconnect(m_conn); }
+    EmitRecorder(const EmitRecorder &) = delete;
+    EmitRecorder &operator=(const EmitRecorder &) = delete;
+    std::vector<int> keys(bool releases = false) const
+    {
+        std::vector<int> out;
+        for (const Emitted &e : list) {
+            if ((e.velocity == 0) == releases)
+                out.push_back(e.key);
+        }
+        return out;
+    }
+    std::vector<Emitted> list;
+
+  private:
+    QElapsedTimer m_clock;
+    QMetaObject::Connection m_conn;
+};
+
+void waitMs(int ms)
+{
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms)
+        QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+}
+
+// The chord audition's length (M10): a beat at the tempo at tick, clamped
+// to 0.4-1.2 s, in the timeline's samples.
+quint32 chordAuditionSamples(const MidiTimeline &timeline, uint64_t tick)
+{
+    const double beat = double(timeline.sampleForTick(tick + timeline.ticksPerBeat) -
+                               timeline.sampleForTick(tick)) /
+                        timeline.sampleRate;
+    return quint32(std::llround(std::clamp(beat, 0.4, 1.2) * timeline.sampleRate));
+}
+
+// docs/markers/PLAN.md step 4 in a standalone SongView (no voicegroup, so
+// every voice is a poly one): chord bands, derived numerals and names,
+// tint, glyph, elision, tooltip, currentChord, and the click audition's
+// notes and gates.
+void checkChordStrip(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "chords: the song did not load"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    int chordChanges = 0;
+    QObject::connect(&view, &SongView::currentChordChanged, &view, [&] { chordChanges++; });
+    view.setGridMinDenom(4);
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "chords: the marker strip is missing"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    const qreal midY = strip->height() / 2.0;
+    const QString dot = QStringLiteral(" \u00B7 ");
+
+    // Am7 at bar 2, IV half way through Verse A, N.C. in Other chunk.
+    const uint64_t am = bar;
+    const uint64_t four = 2 * bar + bar / 2;
+    const uint64_t nc = 6 * bar + bar / 2;
+    const uint64_t verse = 2 * bar;
+    check(doc.setMarker(am, QStringLiteral("Am7")) && doc.setMarker(four, QStringLiteral("IV")) &&
+              doc.setMarker(nc, QStringLiteral("N.C.")),
+          "chords: the chord markers were not added");
+    const int keyless = undo->index();
+    const auto band = [&](uint64_t tick) {
+        const std::vector<MarkerBand> bands = view.markerBands();
+        const MarkerBand *b = bandAt(bands, tick);
+        return b ? *b : MarkerBand();
+    };
+    const auto bandPoint = [&](uint64_t tick) {
+        const MarkerBand b = band(tick);
+        // Right of the label, inside the band, off the edge.
+        return QPointF(std::max(b.labelRect.right(), b.x0) + (b.x1 - b.labelRect.right()) / 2,
+                       midY);
+    };
+
+    // No key: a literal chord is a chord band with no suffix; a numeral is
+    // a plain label; N.C. is a chord band with no pitches.
+    {
+        const MarkerBand a = band(am), iv = band(four), n = band(nc), v = band(verse);
+        check(a.chord && *a.chord == *chord::parseChord(QStringLiteral("Am7")) &&
+                  a.derived.isEmpty() && a.label == QStringLiteral("Am7") &&
+                  !a.glyphRect.isEmpty() && a.labelRect.left() > a.glyphRect.right() &&
+                  a.glyphRect.left() >= a.x0,
+              "chords: a keyless Am7 band is not a chord band with its glyph and bare label");
+        check(!iv.chord && iv.derived.isEmpty() && iv.label == QStringLiteral("IV") &&
+                  iv.glyphRect.isEmpty(),
+              "chords: a numeral with no key is not a plain label");
+        check(n.chord && n.chord->noChord && n.derived.isEmpty() &&
+                  n.label == QStringLiteral("N.C.") && !n.glyphRect.isEmpty(),
+              "chords: N.C. is not a chord band without a numeral");
+        check(!v.chord && v.glyphRect.isEmpty() && v.label == QStringLiteral("Verse A"),
+              "chords: a section label became a chord band");
+        check(view.markerChord(am) == chord::parseChord(QStringLiteral("Am7")) &&
+                  !view.markerChord(four) && !view.markerChord(verse) &&
+                  !view.markerChord(am + 1) && view.markerChord(nc) &&
+                  view.markerChord(nc)->noChord,
+              "chords: markerChord does not resolve the markers");
+    }
+
+    // The tint: a chord band paints in the chord band colour, a plain one
+    // in the band colour; the glyph paints inside its rect.
+    {
+        const QImage image = strip->grab().toImage();
+        const qreal dpr = image.devicePixelRatio();
+        const QColor chordFill = themes::color(themes::Role::song_view_marker_chord_band);
+        const QColor plainFill = themes::color(themes::Role::song_view_marker_band);
+        const auto at = [&](QPointF p) {
+            return QColor(image.pixel(int(p.x() * dpr), int(p.y() * dpr)));
+        };
+        const MarkerBand a = band(am), v = band(verse), n = band(nc);
+        check(chordFill != plainFill && at(QPointF(a.x1 - 4, midY)) == chordFill &&
+                  at(QPointF(n.x1 - 4, midY)) == chordFill &&
+                  at(QPointF(v.x1 - 4, midY)) == plainFill,
+              "chords: a chord band is not tinted, or a plain band is");
+        const auto inked = [&](const QRectF &r) {
+            int n = 0;
+            for (int y = int(r.top() * dpr); y < int(r.bottom() * dpr); y++)
+                for (int x = int(r.left() * dpr); x < int(r.right() * dpr); x++)
+                    n += QColor(image.pixel(x, y)) != chordFill;
+            return n;
+        };
+        const QRectF glyph = a.glyphRect;
+        check(inked(glyph) > 4, "chords: the note glyph did not paint");
+        // The same rect further into the band: nothing but the tint.
+        check(inked(glyph.translated(a.x1 - 8 - glyph.right(), 0)) == 0,
+              "chords: the glyph probe sees ink in an empty band");
+    }
+
+    // A key: the literal gains its numeral, the numeral becomes a chord
+    // band showing its chord; undo makes it plain again.
+    {
+        const int changes = chordChanges;
+        view.commitEditCursor(four + 1);
+        check(!view.currentChord() && chordChanges == changes,
+              "chords: a keyless numeral region has a current chord");
+        check(doc.setKey(0, SongKey{0, true}), "chords: A minor was not set");
+        const MarkerBand a = band(am), iv = band(four), n = band(nc);
+        check(a.derived == QStringLiteral("i7") && a.label == QStringLiteral("Am7") + dot + "i7",
+              "chords: Am7 in A minor does not show i7");
+        check(iv.chord && chord::chordName(*iv.chord) == QStringLiteral("D") &&
+                  iv.derived == QStringLiteral("D") &&
+                  iv.label == QStringLiteral("IV") + dot + "D" && !iv.glyphRect.isEmpty(),
+              "chords: IV in A minor is not a D chord band");
+        check(n.derived.isEmpty() && n.label == QStringLiteral("N.C."),
+              "chords: N.C. gained a numeral");
+        check(view.currentChord() &&
+                  chord::chordName(*view.currentChord()) == QStringLiteral("D") &&
+                  chordChanges == changes + 1,
+              "chords: a key did not make the numeral region's chord current, once");
+        // A flat key respells it: IV in F major is Bb.
+        check(doc.setKey(0, SongKey{-1, false}), "chords: F major was not set");
+        check(band(four).label == QStringLiteral("IV") + dot + "Bb" &&
+                  band(am).label == QStringLiteral("Am7") + dot + "iii7" &&
+                  chord::chordName(*view.currentChord()) == QStringLiteral("Bb") &&
+                  chordChanges == changes + 2,
+              "chords: a key change did not re-resolve the numeral (Bb, iii7)");
+        // A key change elsewhere: nothing current changes.
+        check(doc.setKey(5 * bar, SongKey{2, false}) && chordChanges == changes + 2,
+              "chords: a later key change announced a chord change");
+        undo->undo();
+        undo->undo();
+        check(band(four).derived == QStringLiteral("D") && chordChanges == changes + 3,
+              "chords: undoing the key change did not go back to D");
+        undo->undo();
+        check(!band(four).chord && band(four).label == QStringLiteral("IV") &&
+                  band(am).label == QStringLiteral("Am7") && !view.currentChord() &&
+                  chordChanges == changes + 4 && undo->index() == keyless,
+              "chords: undoing the key did not make the numeral plain again");
+        undo->redo();
+        check(band(four).chord && band(four).derived == QStringLiteral("D"),
+              "chords: redoing the key did not make IV a chord again");
+        // The current chord follows the cursor; a rename re-resolves it.
+        view.commitEditCursor(am);
+        check(view.currentChord() && *view.currentChord() == *chord::parseChord("Am7") &&
+                  chordChanges == changes + 6,
+              "chords: the cursor in the Am7 region did not make it current");
+        view.commitEditCursor(am + 1);
+        check(chordChanges == changes + 6, "chords: moving inside a region announced a chord");
+        doc.setMarker(am, QStringLiteral("Am9"));
+        check(chord::chordName(*view.currentChord()) == QStringLiteral("Am9") &&
+                  chordChanges == changes + 7,
+              "chords: renaming the current chord marker was not announced");
+        undo->undo();
+        view.commitEditCursor(verse);
+        check(!view.currentChord() && chordChanges == changes + 9,
+              "chords: a plain region has a current chord");
+    }
+
+    // Tooltips: the chord, its notes, its numeral, the click hint; a plain
+    // band shows nothing while its label fits.
+    {
+        const QString a = view.markerToolTip(bandPoint(am));
+        check(a.contains(QStringLiteral("Chord Am7: A C E G")) &&
+                  a.contains(QStringLiteral("i7 in A minor")) &&
+                  a.contains(QStringLiteral("Click to hear")),
+              "chords: the Am7 tooltip is missing its chord, notes, numeral or hint");
+        const QString iv = view.markerToolTip(bandPoint(four));
+        check(iv.contains(QStringLiteral("Chord D: D F# A")) &&
+                  iv.contains(QStringLiteral("IV in A minor")),
+              "chords: the IV tooltip is missing its chord or numeral");
+        check(view.markerToolTip(bandPoint(nc)).contains(QStringLiteral("No chord")),
+              "chords: the N.C. tooltip does not say no chord");
+        check(view.markerToolTip(bandPoint(verse)).isEmpty(),
+              "chords: a plain band whose label fits has a tooltip");
+        view.setChordAuditionEnabled(false);
+        check(!view.markerToolTip(bandPoint(am)).contains(QStringLiteral("Click to hear")),
+              "chords: the click hint shows with the audition off");
+        view.setChordAuditionEnabled(true);
+    }
+
+    // The audition (M10, M11): a click on a chord band places the cursor
+    // and plays the chord on the selected track for about a beat; the next
+    // click cuts it.
+    int track = -1;
+    for (int t = 0; t < 16 && track < 0; t++) {
+        if (timeline->tracks[t].used)
+            track = t;
+    }
+    view.selectTrack(track);
+    {
+        // Stopped: whether the last audition still sounds is the clock's
+        // say, moved by hand below.
+        view.setChordAuditionClockForTest(0);
+        const quint32 samples = chordAuditionSamples(*timeline, am);
+        EmitRecorder rec(&view);
+        click(strip, bandPoint(am));
+        check(view.editCursorTick() == am, "chords: a chord band click did not place the cursor");
+        bool ok = rec.keys() == std::vector<int>{57, 60, 64, 67} && rec.keys(true).empty();
+        for (const Emitted &e : rec.list)
+            ok = ok && e.track == track && e.velocity == 100 && e.samples == samples &&
+                 e.volume == view.auditionVolume(track, am) && e.pan == view.auditionPan(track, am);
+        check(ok && samples >= 19200 && samples <= 57600,
+              "chords: a click on Am7 did not play A C E G for about a beat");
+        // The clamp: a slow tempo plays 1.2 s, a fast one 0.4 s.
+        for (const auto &[bpm, want] : {std::pair<int, quint32>{30, 57600}, {240, 19200}}) {
+            doc.setStartTempo(bpm);
+            rec.list.clear();
+            click(strip, bandPoint(am));
+            check(rec.keys().size() == 4 && rec.list.back().samples == want,
+                  "chords: the audition length is not clamped to 0.4-1.2 s");
+            undo->undo();
+        }
+        rec.list.clear();
+        click(strip, bandPoint(four));
+        check(rec.keys(true) == std::vector<int>{57, 60, 64, 67} &&
+                  rec.keys() == std::vector<int>{50, 54, 57} && rec.list[0].velocity == 0,
+              "chords: the next chord did not cut the last one, or IV is not D F# A");
+        // Only notes still sounding are released: one run out may be a
+        // key held on the keyboard by now. IV's notes end ceil(ms) on.
+        {
+            const qint64 fourMs = qint64(
+                std::ceil(chordAuditionSamples(*timeline, four) * 1000.0 / timeline->sampleRate));
+            view.setChordAuditionClockForTest(fourMs);
+            rec.list.clear();
+            click(strip, bandPoint(am));
+            check(rec.keys(true).empty() && rec.keys() == std::vector<int>{57, 60, 64, 67},
+                  "chords: a run-out audition's keys were released by the next one");
+            const qint64 amMs = qint64(std::ceil(samples * 1000.0 / timeline->sampleRate));
+            view.setChordAuditionClockForTest(fourMs + amMs - 1);
+            rec.list.clear();
+            click(strip, bandPoint(four));
+            check(rec.keys(true) == std::vector<int>{57, 60, 64, 67},
+                  "chords: a still-sounding audition was not cut");
+            view.setChordAuditionClockForTest(0);
+        }
+        // Gates: N.C. and plain labels, the preference, a take, an
+        // unresolved numeral.
+        rec.list.clear();
+        click(strip, bandPoint(nc));
+        click(strip, bandPoint(verse));
+        check(rec.list.empty() || rec.keys().empty(),
+              "chords: N.C. or a plain label played something");
+        rec.list.clear();
+        view.setChordAuditionEnabled(false);
+        click(strip, bandPoint(am));
+        check(rec.list.empty() && view.editCursorTick() == am,
+              "chords: the click played with the preference off, or stopped navigating");
+        view.setChordAuditionEnabled(true);
+        view.setOverdubLatch();
+        click(strip, bandPoint(am));
+        view.clearPunchLatch();
+        view.setPunchLatch(0, bar);
+        click(strip, bandPoint(am));
+        check(rec.list.empty(), "chords: the click played while a take records");
+        view.clearPunchLatch();
+        click(strip, bandPoint(am));
+        check(rec.keys() == std::vector<int>{57, 60, 64, 67},
+              "chords: the click did not play again after the take");
+        // While playing it is still an ear check; a locked song plays too.
+        rec.list.clear();
+        view.setPlayheadSample(timeline->sampleForTick(bar / 2), true);
+        doc.setLocked(true);
+        click(strip, bandPoint(am));
+        doc.setLocked(false);
+        view.setPlayheadSample(timeline->sampleForTick(bar / 2), false);
+        check(rec.keys() == std::vector<int>{57, 60, 64, 67},
+              "chords: the click did not play during playback or on a locked song");
+        rec.list.clear();
+        undo->undo(); // the key: IV is plain again
+        click(strip, bandPoint(four));
+        check(rec.keys().empty(), "chords: an unresolved numeral played");
+        undo->redo();
+        // M11: the DirectSound chord fits the engine's PCM channels. Am13
+        // is six notes; five drop the 5th, three keep root, 3rd and 7th.
+        check(doc.setMarker(am, QStringLiteral("Am13")), "chords: Am13 was not set");
+        for (const auto &[maxNotes, want] :
+             {std::pair<int, std::vector<int>>{6, {57, 60, 64, 67, 71, 78}},
+              {5, {57, 60, 67, 71, 78}},
+              {3, {57, 60, 67}},
+              {0, {57}},
+              {9, {57, 60, 64, 67, 71, 78}}}) {
+            view.setChordAuditionMaxNotes(maxNotes);
+            rec.list.clear();
+            const bool played = view.auditionChordMarker(am);
+            if (!check(played && rec.keys() == want, "chords: Am13 did not fit the note budget")) {
+                QStringList got;
+                for (const int k : rec.keys())
+                    got << QString::number(k);
+                std::printf("  in %d notes: [%s]\n", maxNotes, qPrintable(got.join(' ')));
+            }
+        }
+        check(view.chordAuditionMaxNotes() == chord::kMaxVoicingNotes,
+              "chords: the note budget is not clamped to 1-6");
+        undo->undo();
+    }
+
+    // PORYDAW_CHORD_SHOT=<png>: the strip with its chord bands, to look at.
+    const QString shot = qEnvironmentVariable("PORYDAW_CHORD_SHOT");
+    if (!shot.isEmpty())
+        strip->grab().save(shot);
+
+    // Elision (M17): zooming out drops the suffix before the label is
+    // elided, then the label goes.
+    {
+        const QString full = QStringLiteral("Am7") + dot + "i7";
+        int state = 0; // 0 full, 1 bare label, 2 elided, 3 none
+        bool sawBare = false, ordered = true;
+        for (int i = 0; i < 200 && state < 3; i++) {
+            const MarkerBand a = band(am);
+            int now;
+            if (a.label == full)
+                now = 0;
+            else if (a.label == QStringLiteral("Am7"))
+                now = 1;
+            else if (!a.label.isEmpty() && a.label.endsWith(QChar(0x2026)) &&
+                     !a.label.contains(QChar(0x00B7)))
+                now = 2;
+            else if (a.label.isEmpty())
+                now = 3;
+            else
+                now = -1;
+            ordered = ordered && now >= state;
+            sawBare = sawBare || now == 1;
+            state = std::max(state, now);
+            (void)strip->grab();
+            view.zoomAroundContentX(0.97, 0.0);
+        }
+        check(ordered && sawBare && state == 3,
+              "chords: zooming out did not drop the suffix, then elide, then drop the label");
+    }
+}
 } // namespace
 
 bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
@@ -2796,6 +3221,186 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
         check(!enabled && !doc.findKeySig(0, nullptr) && undo->index() == before,
               "a locked song's Key row was editable or wrote a key");
         doc.setLocked(false);
+    }
+
+    // Chord audition on the live engine (docs/markers/PLAN.md M10, M11): a
+    // DirectSound track sounds the whole chord at once; a CGB track plays
+    // it as an upward arpeggio, one note at a time; the Audio page's
+    // preference reaches the view; an arpeggio stops on a song swap, a
+    // document reset and the view's destruction.
+    if (m_audioOk) {
+        SongDocument &doc = m_active->doc;
+        const uint64_t bar = uint64_t(doc.smf().division) * 4;
+        const M4AEngine *engine = m_audio.liveEngineForTest();
+        const double rate = m_audio.sampleRate();
+        const auto pumpMs = [&](int ms) { m_audio.pumpForTest(uint32_t(rate * ms / 1000.0)); };
+        const auto keyed = [&](int track) {
+            std::vector<int> keys;
+            for (int i = 0; i < MAX_PCM_CHANNELS; i++) {
+                const M4APCMChannel &ch = engine->pcmChannels[i];
+                if ((ch.status & CHN_ON) && !(ch.status & (CHN_STOP | CHN_IEC)) &&
+                    ch.trackIndex == track)
+                    keys.push_back(ch.midiKey);
+            }
+            for (int i = 0; i < MAX_CGB_CHANNELS; i++) {
+                const M4ACGBChannel &ch = engine->cgbChannels[i];
+                if ((ch.status & CHN_ON) && !(ch.status & (CHN_STOP | CHN_IEC)) &&
+                    ch.trackIndex == track)
+                    keys.push_back(ch.midiKey);
+            }
+            std::sort(keys.begin(), keys.end());
+            return keys;
+        };
+        check(doc.setMarker(bar, QStringLiteral("Am")), "audition: the Am marker was not added");
+        const std::vector<int> am{57, 60, 64};
+        // A track per kind at the marker: a plain DirectSound voice (every
+        // chord key on PCM) and a CGB one.
+        int poly = -1, mono = -1;
+        const int selected = view.selectedTrack();
+        for (int t = 0; t < 16; t++) {
+            if (!m_active->timeline->tracks[t].used)
+                continue;
+            view.selectTrack(t);
+            const SongView::VoiceContext ctx = view.voiceContext(bar);
+            if (!ctx.voice)
+                continue;
+            int psg = 0;
+            for (const int key : am)
+                psg += VelocityMap::resolve(ctx.voice, uint8_t(key), ctx.trackVolume, ctx.trackPan)
+                           .isPsg();
+            if (psg == 3 && mono < 0)
+                mono = t;
+            else if (psg == 0 && poly < 0 && (ctx.voice->type & 0xC7) == 0 && ctx.voice->wav)
+                poly = t;
+        }
+        if (check(poly >= 0 && mono >= 0, "audition: no DirectSound and CGB track to play on")) {
+            std::printf("markercheck: chord audition on tracks %d (DirectSound) and %d (CGB)\n",
+                        poly, mono);
+            const auto band = [&] {
+                const std::vector<MarkerBand> bands = view.markerBands();
+                const MarkerBand *b = bandAt(bands, bar);
+                return b ? QPointF((b->labelRect.right() + b->x1) / 2, strip->height() / 2.0)
+                         : QPointF();
+            };
+            view.selectTrack(poly);
+            pumpMs(1500);
+            // The audition's clock stands still, but for the run-out jump
+            // below.
+            view.setChordAuditionClockForTest(0);
+            click(strip, band());
+            pumpMs(30);
+            check(keyed(poly) == am, "audition: a DirectSound track did not sound the chord");
+            pumpMs(1500);
+            check(keyed(poly).empty(), "audition: the chord did not stop after its length");
+
+            // The CGB track: one note at a time, upward. The chord before
+            // has run out (1.2 s at most): none of its keys is released.
+            view.setChordAuditionClockForTest(1300);
+            view.selectTrack(mono);
+            EmitRecorder rec(&view);
+            click(strip, band());
+            pumpMs(10);
+            std::vector<std::vector<int>> heard{keyed(mono)};
+            for (size_t n = 1; n < am.size(); n++) {
+                QElapsedTimer wait;
+                wait.start();
+                while (rec.keys().size() <= n && wait.elapsed() < 2000)
+                    QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+                pumpMs(10);
+                heard.push_back(keyed(mono));
+            }
+            check(heard == std::vector<std::vector<int>>{{57}, {60}, {64}},
+                  "audition: a CGB track did not play the chord one note at a time, upward");
+            check(rec.keys(true).empty(),
+                  "audition: a run-out chord's keys were released by the next one");
+            // In order, one timer tick apart (a loose bound: a loaded
+            // machine's ticks run late, never early), its notes' lengths
+            // adding up to the chord's.
+            bool spaced = rec.keys() == am;
+            quint64 total = 0;
+            qint64 last = -1000;
+            for (const Emitted &e : rec.list) {
+                total += e.samples;
+                spaced = spaced && e.ms - last >= 20;
+                last = e.ms;
+            }
+            check(spaced && total == chordAuditionSamples(*m_active->timeline, bar),
+                  "audition: the arpeggio is not spaced, or overruns the chord's length");
+            pumpMs(1500);
+
+            // M11: a DirectSound chord fits the Audio page's polyphony: a
+            // thirteenth sounds five notes at the default, three at three.
+            check(doc.setMarker(bar, QStringLiteral("Am13")), "audition: Am13 was not set");
+            view.selectTrack(poly);
+            const auto playAt = [&](int maxPcm) {
+                EngineSettings settings = m_engineSettings;
+                settings.maxPcmChannels = maxPcm;
+                m_settingsDialog->audioPage()->setEngineSettings(settings);
+                QElapsedTimer wait; // the page's change applies once it settles
+                wait.start();
+                while ((view.chordAuditionMaxNotes() != std::min(maxPcm, 6) ||
+                        m_audio.maxPcmChannels() != maxPcm) &&
+                       wait.elapsed() < 3000)
+                    QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents, 5);
+                view.setChordAuditionClockForTest(100000 + maxPcm * 10000);
+                click(strip, band());
+                pumpMs(30);
+                const std::vector<int> heard = keyed(poly);
+                pumpMs(1500);
+                return heard;
+            };
+            const int defaultPcm = m_engineSettings.maxPcmChannels;
+            const std::vector<int> five = playAt(5);
+            const std::vector<int> three = playAt(3);
+            check(five == std::vector<int>{57, 60, 67, 71, 78},
+                  "audition: Am13 did not sound five notes at five PCM channels");
+            check(three == std::vector<int>{57, 60, 67},
+                  "audition: Am13 did not sound three notes at three PCM channels");
+            playAt(defaultPcm);
+            doc.undoStack()->undo();
+            view.setChordAuditionClockForTest(-1);
+
+            // The Audio page's preference reaches the view.
+            m_settingsDialog->audioPage()->setChordAudition(false);
+            rec.list.clear();
+            view.selectTrack(poly);
+            click(strip, band());
+            check(!view.chordAuditionEnabled() && rec.list.empty(),
+                  "audition: turning the preference off did not reach the view");
+            m_settingsDialog->audioPage()->setChordAudition(true);
+            check(view.chordAuditionEnabled(), "audition: the preference did not come back");
+            pumpMs(1500);
+
+            // A standalone view on the same song and voicegroup: song swap,
+            // document reset and destruction stop an arpeggio mid-way.
+            const auto midArp = [&](const std::function<void(SongView &)> &cut, bool stops,
+                                    const char *what) {
+                auto sv = std::make_unique<SongView>();
+                sv->setSong(m_active->timeline.get(), m_active->voicegroup);
+                sv->setDocument(&doc);
+                sv->selectTrack(mono);
+                EmitRecorder r(sv.get());
+                check(sv->auditionChordMarker(bar) && r.list.size() == 1, what);
+                cut(*sv);
+                const size_t after = r.list.size();
+                if (stops) {
+                    waitMs(400);
+                    check(r.list.size() == after, what);
+                }
+                sv.reset();
+                waitMs(400); // a dangling timer would fire into the dead view
+            };
+            midArp(
+                [&](SongView &sv) { sv.setSong(m_active->timeline.get(), m_active->voicegroup); },
+                true, "audition: a song swap did not stop the arpeggio");
+            midArp([&](SongView &sv) { sv.setDocument(nullptr); }, true,
+                   "audition: a document reset did not stop the arpeggio");
+            midArp([&](SongView &) {}, false, "audition: destroying the view mid-arpeggio");
+        }
+        view.selectTrack(selected);
+        doc.undoStack()->undo();
+    } else {
+        std::printf("markercheck: chord audition on the live engine skipped: no audio device\n");
     }
 
     if (m_audioOk)
@@ -2899,6 +3504,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     checkStrip(*info, bar);
     checkNavigation(*info, bar);
     checkKeyStrip(*info, bar);
+    checkChordStrip(*info, bar);
     {
         MainWindow window;
         window.show();

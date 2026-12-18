@@ -655,6 +655,55 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   `currentKeyChanged` fires only when that key's value changes. Locked songs show
   keys read-only. The event list summarizes a valid 0x59 as "Key signature A
   minor". `--markercheck` covers it.
+- **Chord markers** (docs/markers/PLAN.md M9–M11, M17–M19; parser `src/core/chord.h`,
+  no UI dependency): a marker whose whole trimmed label parses as a chord symbol
+  (§3 grammar: root `A`–`G` + `#`/`b`; `m min mi - maj Maj dim ° aug + ø sus2 sus4 sus`,
+  `M` only before `7 9 11 13` (`CM`, like "AM", is a plain label);
+  `5 6 7 9 11 13`, `6/9`; `b5 #5 b9 #9 #11 b13 add9 add11`, parentheses ignored;
+  `/` + note-name bass; `N.C.`), or — where a key is in force at its tick — as a
+  Roman numeral (`b`/`#`, `I`–`VII` / `i`–`vii`, `°`/`o`/`ø` on lower case, `+` on
+  upper case, a redundant `m`/`min`/`mi`/`-` ignored between a lower-case numeral
+  and a number (`iim7` = `ii7`, `Im7` refused), the same tail, a note-name slash
+  bass; a numeral after the slash is refused). With a key, any short label that is
+  a numeral (`I`, `V`, `vi`, `io`) is a chord. Nothing is stored: the label is the data. A bare `A`–`G` is a chord
+  (known cost). Numerals: major keys on the major scale; minor keys on the natural
+  minor (`III`, `VI`, `VII`; `bIII`/`bVI`/`bVII` are the same chords; any other
+  accidental moves the natural-minor degree: A minor `bII` = Bb, `#vi°` = F#dim,
+  `#vii°` = G#dim; plain `vii°` = Gdim). Chord bands paint in `song_view_marker_chord_band` with a painted
+  eighth note (`song_view_marker_chord_glyph`) before the label; N.C. is tinted with
+  no numeral. In a keyed span a literal shows its derived numeral (`Am · i`: case
+  from the third, `°` dim, `ø7` half-diminished, `+` aug, extensions carried,
+  out-of-key roots `bII bIII #IV bVI bVII` in major and `bII #III #IV #VI #VII` in
+  minor, slash bass as a note name) and a numeral its resolved chord (`IV · F`);
+  ` · ` is display only, dropped before the label is elided. Spelling follows the
+  key: scale tones as the scale spells them, others as their numeral would (no
+  double accidentals; E#/B#/Cb/Fb only where the scale has them; otherwise flats in
+  flat keys, sharps in sharp keys; so D major `bVI` = Bb); no key: sharps except
+  Bb/Eb/Ab. The tooltip gives
+  the chord, its notes, its numeral and the click hint. `SongView::markerChord(tick)`
+  / `currentChord()` with `currentChordChanged` (a key edit re-resolving the current
+  numeral included). A band click (`markerRegionClicked`) on a chord band also plays
+  it (`auditionChordMarker`): root in MIDI 48–59, tones stacked upward in close
+  position, each pitch class once, slash bass an octave below the root's octave; a
+  DirectSound voice sounds at most the engine's PCM channel count (Settings → Audio
+  polyphony, pushed to `SongView::setChordAuditionMaxNotes`, clamped 1–6), a CGB
+  arpeggio at most 6. Over budget, tones go in order (ties: the higher first): one
+  the slash bass doubles, the perfect 5th, a natural 11th, a natural 9th, the root
+  under a slash bass, a natural 13th, altered tensions, the 6th/7th, an altered 5th
+  (or a power chord's 5th), the 3rd/sus tone, the root; the bass never
+  (`chord::voicing(chord, maxNotes)`); on the selected track at its VOL/PAN at the marker for a
+  beat at the tempo there (0.4–1.2 s) through the live engine's timed previews. A
+  CGB voice (any chord key resolving to square/wave/noise) gets an upward arpeggio,
+  80 ms a note (less when the length is short), the last ringing to the end, timed by
+  a SongView-owned timer stopped by the next audition, a song or document swap, a
+  take starting, the preference going off, and the view's destruction. The next
+  audition releases early only the last one's notes still inside their length
+  (each note's end kept on a view clock), never a key that has run out, which may
+  be held on the keyboard by then. Nothing plays for N.C., plain labels, an
+  unused selected track, while a take (count-in included) is latched, or with
+  Settings → Audio → Play chord markers on click off (`chordMarkerAudition`, default
+  on, app-wide). It plays during playback and on locked songs. `--chordcheck` covers
+  the parser, numerals, spelling and voicing; `--markercheck` the strip and audition.
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
   (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle),
   plus the song's Key (the tick-0 Key Signature, None or one of the 30
