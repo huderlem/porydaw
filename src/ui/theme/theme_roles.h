@@ -206,6 +206,11 @@ enum class Role {
     // The stripe along the bottom of the band holding the playhead
     // (playing) or the edit cursor (stopped) (docs/markers/PLAN.md M7).
     song_view_marker_current,
+    // A key change's chip in the marker strip (docs/markers/PLAN.md M16):
+    // its fill, standing off the band it sits on, and its outline. The chip
+    // text is song_view_primary_text.
+    song_view_key_chip,
+    song_view_key_chip_border,
     song_view_add_automation_lane_action,
 
     // Sample Editor waveform trace, painted on the item surface behind it.

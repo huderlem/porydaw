@@ -55,6 +55,15 @@ bool metaIsTempo(const SmfEvent &ev)
     return ev.isMeta() && ev.metaType == 0x51 && ev.blob.size() == 3;
 }
 
+// A Key Signature meta's key (docs/markers/PLAN.md M15); nullopt for any
+// other event and for a malformed payload.
+std::optional<SongKey> keySigOf(const SmfEvent &ev)
+{
+    if (!ev.isMeta() || ev.metaType != 0x59)
+        return std::nullopt;
+    return SongKey::fromMetaPayload(ev.blob);
+}
+
 // Move the chunk at `from` to index `to`, the chunks between shifting by one
 // toward the vacated slot. applyOps and revertOps share it with the endpoints
 // swapped — the mirror lives here, not in two hand-maintained rotates — and
@@ -2026,6 +2035,50 @@ bool SongDocument::removeTimeRange(uint64_t startTick, uint64_t endTick, const R
         } else {
             rippleStream(marks);
         }
+        // Song keys (M15): one stream too, with the markers' song-end rule,
+        // and one more: the key rescued to the seam is dropped when it equals
+        // the key already in force there (the last key before the cut), as
+        // it would only restate it. A key exactly at the cut's end is no
+        // rescue: it shifts onto the seam whatever it says.
+        {
+            std::vector<StreamPt> keys;
+            std::vector<SongKey> values;
+            for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+                const auto &evs = m_smf.tracks[t].events;
+                for (size_t i = 0; i < evs.size(); i++) {
+                    if (metaIsKeySig(evs[i]))
+                        keys.push_back({int(t), i, evs[i].tick});
+                }
+            }
+            std::stable_sort(keys.begin(), keys.end(),
+                             [](const StreamPt &a, const StreamPt &b) { return a.tick < b.tick; });
+            bool seamCovered = false;
+            int winner = -1;
+            std::optional<SongKey> before;
+            for (size_t i = 0; i < keys.size(); i++) {
+                const SongKey key = *keySigOf(m_smf.tracks[keys[i].smfTrack].events[keys[i].index]);
+                if (keys[i].tick < s)
+                    before = key; // sorted: the last one is the one in force
+                if (keys[i].tick == e)
+                    seamCovered = true;
+                if (keys[i].tick >= s && keys[i].tick < e)
+                    winner = int(i);
+                values.push_back(key);
+            }
+            const bool rescue = winner >= 0 && !seamCovered && e < songEnd &&
+                                !(before && *before == values[size_t(winner)]);
+            for (size_t i = 0; i < keys.size(); i++) {
+                const StreamPt &pt = keys[i];
+                if (pt.tick < s)
+                    taken[pt.smfTrack][pt.index] = true;
+                else if (pt.tick >= e)
+                    moveEvent(pt.smfTrack, pt.index, pt.tick - span);
+                else if (int(i) == winner && rescue)
+                    moveEvent(pt.smfTrack, pt.index, s);
+                else
+                    removeEvent(pt.smfTrack, pt.index);
+            }
+        }
         // Every remaining meta and sysex — loop markers, text commands,
         // markers — is never deleted: inside the range it clamps to the
         // seam, past it it shifts left.
@@ -2583,6 +2636,103 @@ bool SongDocument::deleteMarker(uint64_t tick)
     return true;
 }
 
+std::vector<DocKeySig> SongDocument::keySignatures() const
+{
+    std::vector<DocKeySig> all;
+    for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+        const auto &evs = m_smf.tracks[t].events;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (const std::optional<SongKey> key = keySigOf(evs[i]))
+                all.push_back({int(t), i, evs[i].tick, *key});
+        }
+    }
+    std::stable_sort(all.begin(), all.end(),
+                     [](const DocKeySig &a, const DocKeySig &b) { return a.tick < b.tick; });
+    // One per tick: the last in chunk/event order wins, as for markers.
+    std::vector<DocKeySig> out;
+    for (const DocKeySig &sig : all) {
+        if (!out.empty() && out.back().tick == sig.tick)
+            out.back() = sig;
+        else
+            out.push_back(sig);
+    }
+    return out;
+}
+
+bool SongDocument::findKeySig(uint64_t tick, DocKeySig *out) const
+{
+    for (const DocKeySig &sig : keySignatures()) {
+        if (sig.tick == tick) {
+            if (out)
+                *out = sig;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<SongKey> SongDocument::keyAt(uint64_t tick) const
+{
+    std::optional<SongKey> key;
+    for (const DocKeySig &sig : keySignatures()) {
+        if (sig.tick > tick)
+            break;
+        key = sig.key;
+    }
+    return key;
+}
+
+bool SongDocument::setKey(uint64_t tick, const SongKey &key)
+{
+    if (m_smf.tracks.empty() || !SongKey::fromMetaPayload(key.metaPayload()))
+        return false;
+    DocKeySig existing;
+    std::vector<EditOp> ops;
+    EditOp op;
+    const bool change = findKeySig(tick, &existing);
+    if (change) {
+        if (existing.key == key)
+            return false;
+        // In place: the key keeps its chunk and its spot in the tick group.
+        op.type = EditOp::ModifyEvent;
+        op.smfTrack = existing.smfTrack;
+        op.index = existing.index;
+        op.event = m_smf.tracks[existing.smfTrack].events[existing.index];
+    } else {
+        // New keys go in the conductor chunk, like markers, and never past
+        // its end (markerTickLimit: the build must not get longer).
+        if (tick > markerTickLimit())
+            return false;
+        op.type = EditOp::InsertEvent;
+        op.smfTrack = 0;
+        op.event.tick = tick;
+        op.event.status = 0xFF;
+        op.event.metaType = 0x59;
+    }
+    op.event.blob = key.metaPayload();
+    ops.push_back(op);
+    pushEdit(change ? tr("change key") : tr("set key"), std::move(ops));
+    return true;
+}
+
+bool SongDocument::deleteKey(uint64_t tick)
+{
+    std::vector<EditOp> ops;
+    for (size_t t = 0; t < m_smf.tracks.size(); t++) {
+        const auto &evs = m_smf.tracks[t].events;
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < evs.size(); i++) {
+            if (evs[i].tick == tick && metaIsKeySig(evs[i]))
+                indices.push_back(i);
+        }
+        appendRemoveOps(ops, int(t), std::move(indices));
+    }
+    if (ops.empty())
+        return false;
+    pushEdit(tr("remove key"), std::move(ops));
+    return true;
+}
+
 int SongDocument::freeChannel() const
 {
     bool used[16] = {};
@@ -2696,16 +2846,38 @@ void SongDocument::appendDeleteTrackOps(std::vector<EditOp> &ops, int smfTrack) 
                 ops.push_back(rescue);
             }
         }
-        // Song markers label the whole song, not the track: they move to
-        // chunk 0 too.
-        for (const SmfEvent &ev : evs) {
-            if (metaIsSongMarker(ev)) {
-                EditOp rescue;
-                rescue.type = EditOp::InsertEvent;
-                rescue.smfTrack = 0;
-                rescue.event = ev;
-                ops.push_back(rescue);
+        // Song markers and keys label the whole song, not the track: they
+        // move to chunk 0 too. Never past chunk 0's end, though (an insert
+        // there would grow it, and the built song with it: markerTickLimit's
+        // rule): a foreign file's later one is pulled back to that end, or
+        // dropped when one of its kind already sits there (one per tick).
+        const uint64_t end0 = m_smf.tracks[0].endTick;
+        bool markerAtEnd = false;
+        bool keyAtEnd = false;
+        for (const SmfTrack &track : m_smf.tracks) {
+            for (const SmfEvent &ev : track.events) {
+                if (ev.tick != end0)
+                    continue;
+                markerAtEnd = markerAtEnd || metaIsSongMarker(ev);
+                keyAtEnd = keyAtEnd || metaIsKeySig(ev);
             }
+        }
+        for (const SmfEvent &ev : evs) {
+            const bool marker = metaIsSongMarker(ev);
+            if (!marker && !metaIsKeySig(ev))
+                continue;
+            EditOp rescue;
+            rescue.type = EditOp::InsertEvent;
+            rescue.smfTrack = 0;
+            rescue.event = ev;
+            if (ev.tick > end0) {
+                bool &occupied = marker ? markerAtEnd : keyAtEnd;
+                if (occupied)
+                    continue;
+                occupied = true;
+                rescue.event.tick = end0;
+            }
+            ops.push_back(rescue);
         }
         // If the winning loop marker lives in the doomed chunk, move it to
         // chunk 0 (where setLoopTick puts new ones) so the loop survives.
@@ -2848,6 +3020,11 @@ bool metaIsSongMarker(const SmfEvent &ev)
     return ev.isMeta() && ev.metaType == 0x06 && !metaIsLoopCommand(ev);
 }
 
+bool metaIsKeySig(const SmfEvent &ev)
+{
+    return keySigOf(ev).has_value();
+}
+
 namespace {
 
 // Latin-1 (SMF text metas have no declared encoding), capped at 64 chars,
@@ -2942,7 +3119,7 @@ bool SongDocument::moveTrack(int engineTrack, int targetEngine)
     // first chunk (so does the tempo lane). When the move changes which
     // chunk is first, those globals stay with position 0: strip them from
     // the old seq chunk and re-insert into the new one, and so do the song
-    // markers (they label the song, not the track). Everything else —
+    // markers and keys (they label the song, not the track). Everything else —
     // channel events, the track's name meta — travels with its chunk.
     std::vector<SmfEvent> rescued;
     if (fromChunk == 0 || toChunk == 0) {
@@ -2968,7 +3145,7 @@ bool SongDocument::moveTrack(int engineTrack, int targetEngine)
                 continue;
             }
             if (metaIsTempo(ev) || metaIsTimeSig(ev) || smfMetaIsMarker(ev) ||
-                metaIsSongMarker(ev)) {
+                metaIsSongMarker(ev) || metaIsKeySig(ev)) {
                 indices.push_back(i);
                 rescued.push_back(ev);
             }

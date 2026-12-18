@@ -326,10 +326,13 @@ inline constexpr auto rolePresetColors = std::array{
     PresetColor::outline,
     // The marker strip's bands sit a step off the chrome; their edges take
     // the muted text ink, which reads on every band. The current band's
-    // stripe takes the pressed-control accent.
+    // stripe takes the pressed-control accent. A key chip is a window-surface
+    // tag on the band, outlined in the edge's muted ink.
     PresetColor::alternate_background,
     PresetColor::secondary_text,
     PresetColor::control_pressed_background,
+    PresetColor::window_background,
+    PresetColor::secondary_text,
     PresetColor::secondary_text,
 
     PresetColor::sample_waveform_ink,

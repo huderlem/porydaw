@@ -619,8 +619,47 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   tick-0 marker in place; loop commands are not part of this stream); track- and
   lane-scoped ripples never move them, and Move/Delete Track keep them in the first
   chunk. Locked (bundle) songs show markers read-only. `--markercheck` covers it.
+- **Song key** (docs/markers/PLAN.md M15–M16): a standard MIDI Key Signature meta
+  (0x59: `sf` −7..7 sharps/flats, `mi` 0 major / 1 minor), read from any chunk and
+  written to the first (mid2agb skips it: the build never changes). Several may
+  exist (modulations): the key in force at a tick is the latest at or before it
+  (`SongDocument::keyAt`; none before the first key, none at all without one).
+  One per tick (the last in chunk/event order wins, as for markers); a 0x59 whose
+  payload is malformed (not 2 bytes, `sf` out of range, `mi` > 1) is no key and no
+  key edit touches it. `SongKey` (src/core/songkey.h, no UI dependency) names the
+  30 signatures as their signature spells them ("A minor", "Bb major", "F# major";
+  the enharmonic pairs sf ±5/±6/±7 are distinct keys) and gives the major or
+  natural-minor scale's pitch classes. Each key change paints in the marker strip
+  as a chip "Key: A minor" at its tick (`song_view_key_chip`, outline
+  `song_view_key_chip_border`): a band label starting under a chip shifts right of
+  it, the next chip or marker edge clips a chip (elided, then bare), and
+  off-screen chips skip the text work. A chip takes the hit inside its rect: a
+  click there is the band click (the cursor to the region start), never an edge
+  drag, and never focuses the marker under it; a double-click or right-click → Change key… opens the key picker, Remove
+  key deletes it. Right-click elsewhere on the strip → Set key here… (the snapped
+  tick, the picker preset to the key in force; choosing the key already in force
+  there writes nothing) — or, while the song has no key, Set song key… at tick 0. The picker: tonic (the mode's 15 signatures by pitch
+  class, both spellings of an enharmonic pair) and Major / Minor; switching mode
+  keeps the tonic and its flat side where it can. Keys never go past chunk 0's end
+  (`markerTickLimit`, as markers). One undo step each (`SongDocument::setKey` —
+  changes the key at the tick in place or adds one — and `deleteKey`). Ripple: as
+  markers (whole-song edits only; a gap at tick 0 leaves a tick-0 key; Move/Delete
+  Track keep valid keys in the first chunk — Delete Track pulls a marker or key
+  past chunk 0's end back to that end, or drops it when one of its kind is already
+  there, so the build never gets longer; malformed 0x59 metas go with a deleted
+  chunk), and on a whole-song delete the last
+  key inside the span moves to the seam — unless a key sits exactly at the span's
+  end (it shifts onto the seam itself), the span reaches the song end, or it
+  equals the key in force just before the span (it would only restate it).
+  `SongView::currentKey()` is the key in force at `markerPositionTick()`;
+  `currentKeyChanged` fires only when that key's value changes. Locked songs show
+  keys read-only. The event list summarizes a valid 0x59 as "Key signature A
+  minor". `--markercheck` covers it.
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
-  (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle).
+  (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle),
+  plus the song's Key (the tick-0 Key Signature, None or one of the 30
+  signatures; written to the `.mid` with the flags as one undo step; disabled on a
+  locked song).
 - **MIDI event list** (View → MIDI Event List; swaps in for the piano roll):
   every event of one SMF chunk as an editable table row — tick, type, channel,
   data bytes, meta/sysex payload, decoded summary — with per-category

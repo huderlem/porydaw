@@ -184,6 +184,8 @@ qt_add_library(porydaw_app STATIC
     src/core/smf.h
     src/core/songdocument.cpp
     src/core/songdocument.h
+    src/core/songkey.cpp
+    src/core/songkey.h
     src/core/timelineplayer.cpp
     src/core/timelineplayer.h
     src/core/velocitymodel.cpp
@@ -249,6 +251,8 @@ qt_add_library(porydaw_app STATIC
     src/ui/bundleimportdialog.h
     src/ui/songsettingsdialog.cpp
     src/ui/songsettingsdialog.h
+    src/ui/keypickerdialog.cpp
+    src/ui/keypickerdialog.h
     src/ui/cpupanel.cpp
     src/ui/cpubudget.h
     src/ui/cpupanel.h

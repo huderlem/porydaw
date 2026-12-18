@@ -95,7 +95,18 @@ testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
 3. **Key signature.** `SongDocument` key list from conductor 0x59 metas,
    set/change/remove ops with undo, ripple (M15); key chip, picker, Song
    Settings row (M16). Checks: round-trip, key-in-force lookup across
-   modulations, ripple, undo, chip driving.
+   modulations, ripple, undo, chip driving. As built: a chip sits just right
+   of the band edge at its tick and is clipped (elided, then bare) by the
+   next chip or marker edge so it never hides where a region starts; a band
+   label under a chip starts right of it. A click on a chip is the band
+   click under it; a double-click opens Change key. On a whole-song delete
+   the last key inside the span moves to the seam (as for markers) unless it
+   equals the key in force just before the span. Malformed 0x59 metas are
+   never edited and travel with their chunk on Move Track; in a deleted
+   non-zero chunk they are deleted with it. Delete Track pulls a rescued
+   marker or key past chunk 0's end back to that end (dropped when one of
+   its kind is already there), so the build never gets longer. A new key
+   equal to the key already in force is no change.
 4. **Chord + numeral parsing, display, audition.** Parser (§3) for literal
    and Roman chords, numeral derivation and key-aware spelling (M17–M19),
    chord band styling (M9), click audition with voicing and the mono-voice

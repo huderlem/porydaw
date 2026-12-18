@@ -621,6 +621,10 @@ Theme derive(const QColor &primary, const QColor &accent)
     theme.color(Role::song_view_marker_edge) = disabledText;
     // The current band's stripe (M7) in the accent: "you are here".
     theme.color(Role::song_view_marker_current) = accent;
+    // A key chip (M16): a window-surface tag on the band, outlined in the
+    // edge's ink.
+    theme.color(Role::song_view_key_chip) = windowBackground;
+    theme.color(Role::song_view_key_chip_border) = disabledText;
     theme.color(Role::song_view_add_automation_lane_action) = disabledText;
 
     // The Sample Editor waveform is a one-pixel trace on the item surface, so

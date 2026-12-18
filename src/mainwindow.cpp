@@ -3599,10 +3599,25 @@ void MainWindow::openSongSettings()
 {
     if (!m_active || m_active->bundle)
         return;
-    SongSettingsDialog dialog(m_active->doc.cfg(), m_active->doc.label(),
-                              voicegroupChoices(*m_active), this);
-    if (dialog.exec() == QDialog::Accepted)
-        m_active->doc.setCfg(dialog.cfg());
+    SongDocument &doc = m_active->doc;
+    SongSettingsDialog dialog(doc.cfg(), doc.label(), voicegroupChoices(*m_active), this);
+    DocKeySig startKey;
+    const std::optional<SongKey> key =
+        doc.findKeySig(0, &startKey) ? std::optional<SongKey>(startKey.key) : std::nullopt;
+    dialog.setSongKey(key, !doc.isLocked());
+    if (dialog.exec() != QDialog::Accepted || !m_active || &m_active->doc != &doc)
+        return;
+    // One undo step for the dialog, the flags and the key together.
+    doc.beginEditGroup(tr("song settings"));
+    doc.setCfg(dialog.cfg());
+    const std::optional<SongKey> chosen = dialog.songKey();
+    if (!doc.isLocked() && chosen != key) {
+        if (chosen)
+            doc.setKey(0, *chosen);
+        else
+            doc.deleteKey(0);
+    }
+    doc.endEditGroup();
 }
 
 void MainWindow::openSettings()

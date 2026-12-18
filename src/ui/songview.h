@@ -129,6 +129,17 @@ struct MarkerBand {
     QString label;        // the text as drawn, elided; empty = edge tick only
     QRectF labelRect;     // where label is drawn (empty when label is)
 };
+// A key change's chip in the marker strip (docs/markers/PLAN.md M16), laid
+// out with the bands (SongView::keyChips): it sits at the key's tick, a
+// band label starting under it shifts right of it, and a later chip
+// clips it.
+struct KeyChip {
+    uint64_t tick = 0;
+    SongKey key;
+    QString text;  // "Key: A minor"
+    QString label; // the text as drawn, elided; empty = a bare chip
+    QRectF rect;   // the chip; empty when off-screen or covered
+};
 } // namespace songview
 
 // Song view: time ruler, multi-track piano roll (selected track in full
@@ -383,6 +394,24 @@ class SongView : public QWidget
     // that tick maps to (the truncated playheadTick can sit a hair under a
     // marker a seek just landed on).
     uint64_t markerPositionTick() const;
+
+    // Song keys (docs/markers/PLAN.md M15, M16): the document's key changes
+    // as of the last refresh (with markers()), empty without a document.
+    // keyAt is the key in force at tick (nullopt before the first key or
+    // with none); currentKey the key in force at markerPositionTick(),
+    // announced by currentKeyChanged. keyChips is the strip's chip layout
+    // (see KeyChip).
+    const std::vector<DocKeySig> &keySignatures() const { return m_keys; }
+    std::optional<SongKey> keyAt(uint64_t tick) const;
+    std::optional<SongKey> currentKey() const { return m_currentKey; }
+    std::vector<songview::KeyChip> keyChips() const;
+    // The strip's "Set key here…" / "Change key…": the key picker for the
+    // key at tick (a new one there: preset to the key in force, else C
+    // major), its choice written with SongDocument::setKey. False when the
+    // song is not editable, the picker is cancelled, or nothing changed (a
+    // new key equal to the key already in force counts as no change); a
+    // new key past the song end is refused with a status message.
+    bool editKeyAt(uint64_t tick);
 
     // Raw MIDI event list: an alternative to the piano roll in the same
     // screen space (the ruler, headers, and automation lanes stay). Per-song
@@ -1090,6 +1119,12 @@ class SongView : public QWidget
     // a marker was added, moved, renamed or removed. A document edit that
     // leaves the markers alone emits nothing.
     void currentMarkerChanged();
+    // currentKey() changed: the key in force at markerPositionTick() is
+    // another one, or none, or now some (the playhead or edit cursor
+    // crossed a key change that changes it, or a key edit did). Crossing a
+    // change to the same key, and edits that leave the key in force alone,
+    // emit nothing.
+    void currentKeyChanged();
     // Jump-from-context voice navigation: the main window raises the
     // voicegroup dock and selects this slot.
     void revealVoiceRequested(int program);
@@ -1149,6 +1184,8 @@ class SongView : public QWidget
     // the playhead tick can call it every frame (during a live edge drag
     // while playing it repaints the strip each frame).
     void updateCurrentMarker(bool force = false);
+    // Recomputes currentKey(); emits currentKeyChanged when it changed.
+    void updateCurrentKey();
     // Adds the empty lanes (and the take's lanes) the model lacks; true
     // when it added one.
     bool mergeEmptyLanes();
@@ -1229,6 +1266,8 @@ class SongView : public QWidget
     // The current marker's tick as last announced, -1 for none
     // (currentMarkerChanged fires when it moves, not when only the index does).
     int64_t m_currentMarkerTick = -1;
+    std::vector<DocKeySig> m_keys;       // the document's, refreshed with the markers
+    std::optional<SongKey> m_currentKey; // the key in force at markerPositionTick()
     std::shared_ptr<const CpuProfile> m_cpuProfile;
     bool m_cpuProfiling = false;
     int32_t m_cpuBudgetCycles = cpubudget::kDefault;

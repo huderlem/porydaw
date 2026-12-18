@@ -10,6 +10,7 @@
 #include <QLineEdit>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <algorithm>
 
 SongSettingsDialog::SongSettingsDialog(const SongCfg &cfg, const QString &songLabel,
                                        const QStringList &voicegroupArgs, QWidget *parent)
@@ -48,6 +49,19 @@ SongSettingsDialog::SongSettingsDialog(const SongCfg &cfg, const QString &songLa
     m_priority->setValue(cfg.priority);
     m_priority->setToolTip(tr("mid2agb -P: player priority (fanfares interrupt music)."));
     form->addRow(tr("&Priority (-P):"), m_priority);
+
+    // Item data: -1 for None, else sf + 7 + (minor ? 15 : 0) — any one int
+    // that round-trips a signature.
+    m_key = new QComboBox(this);
+    m_key->setObjectName(QStringLiteral("songKey"));
+    m_key->addItem(tr("None"), -1);
+    for (int minor = 0; minor <= 1; minor++) {
+        for (const SongKey &key : SongKey::all(minor != 0))
+            m_key->addItem(key.name(), key.sf + 7 + (key.minor ? 15 : 0));
+    }
+    m_key->setToolTip(tr("The key at the start of the song, shown in the marker strip (a Key "
+                         "Signature event in the song's .mid; the build ignores it)."));
+    form->addRow(tr("&Key:"), m_key);
 
     m_exactGate = new QCheckBox(tr("Exact gate time (-E)"), this);
     m_exactGate->setChecked(cfg.exactGate);
@@ -90,4 +104,19 @@ SongCfg SongSettingsDialog::cfg() const
     cfg.extendedClocks = m_extendedClocks->isChecked();
     cfg.noCompression = m_noCompression->isChecked();
     return cfg;
+}
+
+void SongSettingsDialog::setSongKey(std::optional<SongKey> key, bool editable)
+{
+    const int data = key ? key->sf + 7 + (key->minor ? 15 : 0) : -1;
+    m_key->setCurrentIndex(std::max(0, m_key->findData(data)));
+    m_key->setEnabled(editable);
+}
+
+std::optional<SongKey> SongSettingsDialog::songKey() const
+{
+    const int data = m_key->currentData().toInt();
+    if (data < 0)
+        return std::nullopt;
+    return SongKey{data % 15 - 7, data >= 15};
 }

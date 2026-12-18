@@ -77,6 +77,24 @@ reads them as loop markers: `[`, `]`, `][` and `:`.
 When you insert or remove time across the whole song, the markers move with
 everything else. Hide the row with `View -> Markers`.
 
+### Song key
+
+The Markers row can also show the song's key. Right-click the row and choose
+*Set song key...* to pick a key (a tonic and Major or Minor). It shows as a small
+"Key: A minor" tag at the start of the song. If the key changes partway through,
+right-click where it changes and choose *Set key here...*; each change gets its own
+tag, and the key lasts until the next one.
+
+Right-click a key tag (or double-click it) to change it, or right-click it and
+choose *Remove key*. Clicking a tag works like clicking the marker under it. The
+song's starting key is also in [Song Settings](song-settings.md).
+
+Keys where the same notes have two spellings, like F# major and Gb major, are
+offered both ways, so the key reads the way you think of it. Keys are saved in the
+`.mid` file as standard MIDI key signatures: other music programs show them too, and
+they never change how the song sounds in-game. Like markers, they move with
+whole-song time inserts and removals, and can't go past the end of the song.
+
 ## The transport bar
 
 <!-- TODO: Play/pause/stop, Record (only shown while a MIDI keyboard is

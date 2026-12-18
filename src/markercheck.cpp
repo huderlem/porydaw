@@ -1,7 +1,9 @@
 #include <QAction>
 #include <QApplication>
+#include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDeadlineTimer>
+#include <QDialog>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFontMetricsF>
@@ -10,17 +12,22 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QRadioButton>
+#include <QScrollBar>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUndoStack>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <tuple>
 
 #include "core/miditimeline.h"
 #include "core/songdocument.h"
@@ -29,7 +36,9 @@
 #include "songsession.h"
 #include "ui/keyboardshortcutspage.h"
 #include "ui/keymap.h"
+#include "ui/keypickerdialog.h"
 #include "ui/layout.h"
+#include "ui/songsettingsdialog.h"
 #include "ui/songview.h"
 #include "ui/theme/themeruntime.h"
 #include "ui/typography.h"
@@ -97,8 +106,35 @@
 // does) makes it current, next twice advances two markers, a band click
 // lands on and stripes its band.
 //
+// Keys (step 3, M15-M16): SongKey names all 30 signatures with their own
+// spelling, tonics, both spellings of each enharmonic pair, scales, and
+// refuses malformed payloads. The document reads valid 0x59 metas from any
+// chunk (sorted, the last at a tick wins), leaves malformed ones out and
+// untouched by every key edit, writes an untouched file back byte for byte;
+// keyAt is none before the first key and the latest at or before the tick
+// across modulations; set (in place, or new in chunk 0), change and remove
+// are one undo step each with byte-exact undo, refuse a key past chunk 0's
+// end and out-of-range signatures; whole-song inserts shift keys (a tick-0
+// key stays for a gap at 0), track-scoped ripples never move them, and a
+// whole-song delete rescues the last key inside to the seam unless one sits
+// at the cut's end, the cut reaches the song end, or it equals the key in
+// force before the cut; Move Track and Delete Track keep keys in chunk 0;
+// a saved key reloads. In a standalone SongView: Set song key… on a keyless
+// song (tick 0, picker preset C major), Set key here… at the snapped tick
+// (preset to the key in force), the picker's enharmonic spellings and mode
+// switch, chip layout beside a band at the same tick and inside a band (no
+// overlap, label shifted or ended, clipped by the next marker edge and the
+// next chip, paints in its colour), off-screen chips not laid out, a chip
+// click acting as a band click and never starting an edge drag, the chip
+// menu (Change / Remove / Hide), cancel writing nothing, double-click
+// opening the picker, currentKey / currentKeyChanged (only when the key in
+// force changes), refusal past the song end, and a locked song offering no
+// key edits.
+//
 // Window: View → Markers is on by default, hides and shows the strip,
-// persists, and the strip's own Hide unchecks it.
+// persists, and the strip's own Hide unchecks it. Song Settings' Key row
+// shows and sets the tick-0 key (one undo step with the flags; None removes
+// it; nothing changed pushes nothing; disabled on a locked song).
 
 using songview::kGutterW;
 using songview::MarkerBand;
@@ -587,6 +623,384 @@ void checkDocument(const SongInfo &info, const SmfFile &injected, const QByteArr
     }
 }
 
+// ---------------------------------------------------------------- keys
+
+// docs/markers/PLAN.md step 3 (M15): the key type on its own.
+void checkKeyType()
+{
+    // All 30 signatures: name, tonic pitch class.
+    const struct {
+        int sf;
+        bool minor;
+        const char *name;
+        int pc;
+    } table[] = {
+        {-7, false, "Cb major", 11}, {-6, false, "Gb major", 6}, {-5, false, "Db major", 1},
+        {-4, false, "Ab major", 8},  {-3, false, "Eb major", 3}, {-2, false, "Bb major", 10},
+        {-1, false, "F major", 5},   {0, false, "C major", 0},   {1, false, "G major", 7},
+        {2, false, "D major", 2},    {3, false, "A major", 9},   {4, false, "E major", 4},
+        {5, false, "B major", 11},   {6, false, "F# major", 6},  {7, false, "C# major", 1},
+        {-7, true, "Ab minor", 8},   {-6, true, "Eb minor", 3},  {-5, true, "Bb minor", 10},
+        {-4, true, "F minor", 5},    {-3, true, "C minor", 0},   {-2, true, "G minor", 7},
+        {-1, true, "D minor", 2},    {0, true, "A minor", 9},    {1, true, "E minor", 4},
+        {2, true, "B minor", 11},    {3, true, "F# minor", 6},   {4, true, "C# minor", 1},
+        {5, true, "G# minor", 8},    {6, true, "D# minor", 3},   {7, true, "A# minor", 10},
+    };
+    for (const auto &row : table) {
+        const SongKey key{row.sf, row.minor};
+        if (!check(key.name() == QLatin1String(row.name) && key.tonicPc() == row.pc,
+                   "a key signature's name or tonic is wrong"))
+            std::fprintf(stderr, "  sf %d %s: \"%s\" pc %d\n", row.sf,
+                         row.minor ? "minor" : "major", qUtf8Printable(key.name()), key.tonicPc());
+        const std::optional<SongKey> back = SongKey::fromMetaPayload(key.metaPayload());
+        check(back && *back == key, "a key did not round-trip through its meta payload");
+    }
+    for (int minor = 0; minor <= 1; minor++) {
+        const std::vector<SongKey> all = SongKey::all(minor != 0);
+        bool ordered = all.size() == 15;
+        for (size_t i = 1; ordered && i < all.size(); i++)
+            ordered = all[i - 1].tonicPc() < all[i].tonicPc() ||
+                      (all[i - 1].tonicPc() == all[i].tonicPc() && all[i - 1].sf > all[i].sf);
+        check(ordered, "SongKey::all is not the 15 signatures by tonic, sharps first");
+    }
+    // Enharmonic pairs: both spellings offered, sharps first.
+    const auto names = [](int pc, bool minor) {
+        QStringList out;
+        for (const SongKey &key : SongKey::forTonic(pc, minor))
+            out << key.name();
+        return out;
+    };
+    check(names(6, false) == QStringList{"F# major", "Gb major"} &&
+              names(11, false) == QStringList{"B major", "Cb major"} &&
+              names(1, false) == QStringList{"C# major", "Db major"} &&
+              names(3, true) == QStringList{"D# minor", "Eb minor"} &&
+              names(8, true) == QStringList{"G# minor", "Ab minor"} &&
+              names(10, true) == QStringList{"A# minor", "Bb minor"} &&
+              names(9, true) == QStringList{"A minor"} && names(0, false) == QStringList{"C major"},
+          "forTonic did not offer an enharmonic pair's two spellings (or offered extra)");
+    // Malformed payloads.
+    const QByteArray bad[] = {QByteArray(),
+                              QByteArray("\x01", 1),
+                              QByteArray("\x00\x00\x00", 3),
+                              QByteArray("\x08\x00", 2),
+                              QByteArray("\xF8\x00", 2),
+                              QByteArray("\x00\x02", 2),
+                              QByteArray("\x00\xFF", 2)};
+    for (const QByteArray &payload : bad)
+        check(!SongKey::fromMetaPayload(payload), "a malformed key payload was read as a key");
+    const std::optional<SongKey> flat7 = SongKey::fromMetaPayload(QByteArray("\xF9\x01", 2));
+    check(flat7 && flat7->sf == -7 && flat7->minor, "sf -7 minor did not read");
+    // Scales: major and natural minor.
+    using Scale = std::array<int, 7>;
+    check(SongKey{0, false}.scalePitchClasses() == Scale{0, 2, 4, 5, 7, 9, 11} &&
+              SongKey{0, true}.scalePitchClasses() == Scale{9, 11, 0, 2, 4, 5, 7} &&
+              SongKey{6, false}.scalePitchClasses() == Scale{6, 8, 10, 11, 1, 3, 5} &&
+              SongKey{-6, true}.scalePitchClasses() == Scale{3, 5, 6, 8, 10, 11, 1} &&
+              SongKey{-2, false}.scalePitchClasses() == Scale{10, 0, 2, 3, 5, 7, 9},
+          "a key's scale pitch classes are wrong");
+}
+
+SmfEvent keyMeta(uint64_t tick, const QByteArray &payload)
+{
+    return textMeta(tick, 0x59, payload);
+}
+
+std::vector<std::pair<uint64_t, QString>> keyList(const SongDocument &doc)
+{
+    std::vector<std::pair<uint64_t, QString>> out;
+    for (const DocKeySig &sig : doc.keySignatures())
+        out.push_back({sig.tick, sig.key.name()});
+    return out;
+}
+
+void dumpKeys(const std::vector<std::pair<uint64_t, QString>> &list)
+{
+    for (const auto &k : list)
+        std::fprintf(stderr, "  key %llu %s\n", (unsigned long long)k.first,
+                     qUtf8Printable(k.second));
+}
+
+// Every valid key event at tick, in any chunk.
+int keyEventsAt(const SongDocument &doc, uint64_t tick)
+{
+    int n = 0;
+    for (const SmfTrack &track : doc.smf().tracks) {
+        for (const SmfEvent &ev : track.events)
+            n += (ev.tick == tick && metaIsKeySig(ev)) ? 1 : 0;
+    }
+    return n;
+}
+
+// Every 0x59 meta, valid or not, as (chunk, tick, payload), in file order.
+std::vector<std::tuple<int, uint64_t, QByteArray>> rawKeyMetas(const SongDocument &doc)
+{
+    std::vector<std::tuple<int, uint64_t, QByteArray>> out;
+    for (size_t t = 0; t < doc.smf().tracks.size(); t++) {
+        for (const SmfEvent &ev : doc.smf().tracks[t].events) {
+            if (ev.isMeta() && ev.metaType == 0x59)
+                out.push_back({int(t), ev.tick, ev.blob});
+        }
+    }
+    return out;
+}
+
+// docs/markers/PLAN.md step 3 (M15): the document's keys. `base` is the
+// marker-injected song; keys go on top of it (u = one bar):
+//   chunk 0: A minor at 1u; malformed at 2u (3 bytes, sf 8) and 3u (mi 2);
+//            G major at 3u; D major at 5u; A minor at 6u
+//   chunk 1: Eb major at 4u; Bb major at 5u (shares the tick: it wins)
+void checkKeyDocument(const SongInfo &info, const SmfFile &base, uint64_t u)
+{
+    SmfFile smf = base;
+    insertEvent(smf.tracks[0], keyMeta(1 * u, QByteArray("\x00\x01", 2)));
+    insertEvent(smf.tracks[0], keyMeta(2 * u, QByteArray("\x01\x00\x00", 3)));
+    insertEvent(smf.tracks[0], keyMeta(2 * u, QByteArray("\x08\x00", 2)));
+    insertEvent(smf.tracks[0], keyMeta(3 * u, QByteArray("\x00\x02", 2)));
+    insertEvent(smf.tracks[0], keyMeta(3 * u, QByteArray("\x01\x00", 2)));
+    insertEvent(smf.tracks[1], keyMeta(4 * u, QByteArray("\xFD\x00", 2)));
+    insertEvent(smf.tracks[0], keyMeta(5 * u, QByteArray("\x02\x00", 2)));
+    insertEvent(smf.tracks[1], keyMeta(5 * u, QByteArray("\xFE\x00", 2)));
+    insertEvent(smf.tracks[0], keyMeta(6 * u, QByteArray("\x00\x01", 2)));
+    const QByteArray bytes = smf.write();
+    {
+        QFile out(info.midPath);
+        if (!check(out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size(),
+                   "keys: cannot write the song"))
+            return;
+    }
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "keys: the song with keys did not load"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    check(doc.smf().write() == bytes, "keys: an untouched file with keys did not write back byte "
+                                      "for byte");
+    const auto malformed = [&] {
+        std::vector<std::tuple<int, uint64_t, QByteArray>> out;
+        for (const auto &k : rawKeyMetas(doc)) {
+            if (!SongKey::fromMetaPayload(std::get<2>(k)))
+                out.push_back(k);
+        }
+        return out;
+    };
+    const auto malformedBefore = malformed();
+    check(malformedBefore.size() == 3, "keys: the malformed metas are not in the file");
+
+    // Reading: sorted, one per tick (the last in chunk order wins), any
+    // chunk, malformed ones left out.
+    const auto expected = std::vector<std::pair<uint64_t, QString>>{{1 * u, "A minor"},
+                                                                    {3 * u, "G major"},
+                                                                    {4 * u, "Eb major"},
+                                                                    {5 * u, "Bb major"},
+                                                                    {6 * u, "A minor"}};
+    if (!check(keyList(doc) == expected, "keys: keySignatures() did not read the injected keys"))
+        dumpKeys(keyList(doc));
+    DocKeySig other;
+    check(doc.findKeySig(4 * u, &other) && other.smfTrack == 1 && !doc.findKeySig(2 * u, nullptr),
+          "keys: findKeySig missed a chunk-1 key or found a malformed one");
+
+    // keyAt: before the first key there is none; across the modulations,
+    // the latest at or before the tick.
+    const auto nameAt = [&](uint64_t tick) {
+        const std::optional<SongKey> key = doc.keyAt(tick);
+        return key ? key->name() : QStringLiteral("none");
+    };
+    check(nameAt(0) == "none" && nameAt(u - 1) == "none" && nameAt(u) == "A minor" &&
+              nameAt(3 * u - 1) == "A minor" && nameAt(3 * u) == "G major" &&
+              nameAt(4 * u + 5) == "Eb major" && nameAt(5 * u) == "Bb major" &&
+              nameAt(6 * u) == "A minor" && nameAt(1000 * u) == "A minor",
+          "keys: keyAt is not the latest key at or before the tick");
+
+    // Change in place: one undo step, only the payload changes; the same
+    // key pushes nothing; undo is byte for byte.
+    {
+        const int before = undo->index();
+        DocKeySig g;
+        doc.findKeySig(3 * u, &g);
+        check(doc.setKey(3 * u, SongKey{1, true}) && undo->index() == before + 1 &&
+                  nameAt(3 * u) == "E minor",
+              "keys: changing a key was not one undo step");
+        DocKeySig e;
+        check(doc.findKeySig(3 * u, &e) && e.smfTrack == g.smfTrack && e.index == g.index &&
+                  doc.smf().tracks[0].events.size() == smf.tracks[0].events.size(),
+              "keys: a change did not modify the key in place");
+        check(!doc.setKey(3 * u, SongKey{1, true}) && undo->index() == before + 1,
+              "keys: an unchanged key pushed a command");
+        check(!doc.setKey(3 * u, SongKey{8, false}) && !doc.setKey(9 * u, SongKey{-8, true}) &&
+                  undo->index() == before + 1,
+              "keys: an out-of-range signature was written");
+        undo->undo();
+        check(doc.smf().write() == bytes, "keys: undoing a change did not restore the bytes");
+        undo->redo();
+        check(nameAt(3 * u) == "E minor", "keys: redoing a change failed");
+        undo->undo();
+        // Several at a tick: the winner (chunk 1's) changes.
+        check(doc.setKey(5 * u, SongKey{-1, false}) && nameAt(5 * u) == "F major" &&
+                  keyEventsAt(doc, 5 * u) == 2,
+              "keys: changing a shared-tick key did not change the winner in place");
+        undo->undo();
+    }
+
+    // Add: chunk 0, before the first key too; one undo step.
+    {
+        const int before = undo->index();
+        check(doc.setKey(u / 2, SongKey{-3, false}) && undo->index() == before + 1 &&
+                  nameAt(u / 2) == "Eb major" && nameAt(0) == "none",
+              "keys: adding a key was not one undo step");
+        DocKeySig added;
+        check(doc.findKeySig(u / 2, &added) && added.smfTrack == 0 &&
+                  doc.smf().tracks[0].events[added.index].metaType == 0x59 &&
+                  doc.smf().tracks[0].events[added.index].blob == QByteArray("\xFD\x00", 2),
+              "keys: a new key is not a Key Signature meta in chunk 0");
+        undo->undo();
+        check(doc.smf().write() == bytes, "keys: undoing an add did not restore the bytes");
+        // A tick holding only malformed ones: an add, the malformed ones stay.
+        check(doc.setKey(2 * u, SongKey{2, false}) && nameAt(2 * u) == "D major" &&
+                  malformed() == malformedBefore,
+              "keys: adding where malformed metas sit touched them");
+        undo->undo();
+    }
+
+    // Remove: every valid key at the tick, one step; malformed ones are
+    // never touched (a tick with only those removes nothing).
+    {
+        const int before = undo->index();
+        check(doc.deleteKey(5 * u) && undo->index() == before + 1 && keyEventsAt(doc, 5 * u) == 0 &&
+                  nameAt(5 * u) == "Eb major",
+              "keys: removing did not take every key at the tick");
+        undo->undo();
+        check(!doc.deleteKey(2 * u) && undo->index() == before && doc.smf().write() == bytes,
+              "keys: removing at a tick with only malformed metas changed something");
+        check(doc.deleteKey(3 * u) && malformed() == malformedBefore,
+              "keys: removing a key took a malformed meta at its tick");
+        undo->undo();
+        check(doc.smf().write() == bytes, "keys: undoing the removes did not restore the bytes");
+    }
+
+    // Placement: never past chunk 0's end (the build would get longer).
+    {
+        const auto ends = [&] {
+            std::vector<uint64_t> out;
+            for (const SmfTrack &track : doc.smf().tracks)
+                out.push_back(track.endTick);
+            return out;
+        };
+        const std::vector<uint64_t> endsBefore = ends();
+        const uint64_t limit = doc.markerTickLimit();
+        check(limit > 6 * u, "keys: the song is too short for the key checks");
+        const int before = undo->index();
+        check(!doc.setKey(limit + 1, SongKey{1, false}) && undo->index() == before &&
+                  ends() == endsBefore,
+              "keys: a key was added past the song end");
+        check(doc.setKey(limit, SongKey{1, false}) && ends() == endsBefore &&
+                  doc.deleteKey(limit) && doc.smf().write() == bytes,
+              "keys: adding and removing a key at the song end changed the file");
+        while (undo->index() > before)
+            undo->undo();
+    }
+
+    // Ripples (M15 = M8): whole-song inserts shift the keys at or past the
+    // gap (a gap at tick 0 leaves a tick-0 key); track- and lane-scoped
+    // ripples never move them.
+    {
+        RippleScope whole;
+        whole.wholeSong = true;
+        check(doc.insertTimeRange(2 * u, u, whole), "keys: the whole-song insert pushed nothing");
+        auto want = expected;
+        for (auto &k : want) {
+            if (k.first >= 2 * u)
+                k.first += u;
+        }
+        if (!check(keyList(doc) == want, "keys: a whole-song insert did not shift the later keys"))
+            dumpKeys(keyList(doc));
+        undo->undo();
+        check(doc.setKey(0, SongKey{-2, false}) && doc.insertTimeRange(0, u, whole) &&
+                  nameAt(0) == "Bb major" && doc.findKeySig(2 * u, nullptr),
+              "keys: a whole-song insert at tick 0 moved the tick-0 key, or not the rest");
+        undo->undo();
+        undo->undo();
+        RippleScope track;
+        track.tracks = {0};
+        check(doc.insertTimeRange(2 * u, u, track) && keyList(doc) == expected,
+              "keys: a track-scoped insert moved a key");
+        undo->undo();
+        check(doc.removeTimeRange(2 * u, 5 * u, track) && keyList(doc) == expected,
+              "keys: a track-scoped delete moved or removed a key");
+        undo->undo();
+        check(doc.smf().write() == bytes, "keys: the insert checks did not all undo");
+
+        // Whole-song delete [3u, 4u+1): G and Eb inside; Eb (the last)
+        // still governs what follows, so it moves to the seam; the rest
+        // shift left.
+        const uint64_t span = u + 1;
+        check(doc.removeTimeRange(3 * u, 4 * u + 1, whole), "keys: the whole-song delete pushed "
+                                                            "nothing");
+        want = {{1 * u, "A minor"},
+                {3 * u, "Eb major"},
+                {5 * u - span, "Bb major"},
+                {6 * u - span, "A minor"}};
+        if (!check(keyList(doc) == want, "keys: a whole-song delete did not drop the covered keys, "
+                                         "rescue the last to the seam and shift the rest"))
+            dumpKeys(keyList(doc));
+        check(keyEventsAt(doc, 3 * u) == 1, "keys: a whole-song delete stacked keys on one tick");
+        undo->undo();
+
+        // The seam rule's redundancy: a rescued key equal to the key in
+        // force before the cut is dropped.
+        doc.setKey(4 * u, SongKey{0, true}); // Eb major -> A minor, like the 1u key
+        const int changed = undo->index();
+        check(doc.removeTimeRange(3 * u, 4 * u + 1, whole), "keys: the redundant delete pushed "
+                                                            "nothing");
+        want = {{1 * u, "A minor"}, {5 * u - span, "Bb major"}, {6 * u - span, "A minor"}};
+        if (!check(keyList(doc) == want, "keys: a rescued key equal to the key in force before the "
+                                         "cut was kept"))
+            dumpKeys(keyList(doc));
+        undo->undo();
+        // ... but a key exactly at the cut's end only shifts, whatever it
+        // says.
+        check(doc.removeTimeRange(3 * u, 4 * u, whole), "keys: the seam delete pushed nothing");
+        want = {{1 * u, "A minor"}, {3 * u, "A minor"}, {4 * u, "Bb major"}, {5 * u, "A minor"}};
+        if (!check(keyList(doc) == want && keyEventsAt(doc, 3 * u) == 1,
+                   "keys: a key at the cut's end did not land alone on the seam"))
+            dumpKeys(keyList(doc));
+        undo->undo();
+        while (undo->index() >= changed)
+            undo->undo();
+
+        // A cut reaching the song end rescues nothing.
+        uint64_t songEnd = 0;
+        for (const SmfTrack &t : doc.smf().tracks)
+            songEnd = std::max(songEnd, t.endTick);
+        check(doc.removeTimeRange(5 * u + 1, songEnd, whole), "keys: the delete to the end pushed "
+                                                              "nothing");
+        want = {{1 * u, "A minor"}, {3 * u, "G major"}, {4 * u, "Eb major"}, {5 * u, "Bb major"}};
+        if (!check(keyList(doc) == want, "keys: a delete reaching the song end rescued a key"))
+            dumpKeys(keyList(doc));
+        undo->undo();
+        // From tick 0: G (the last inside) takes tick 0.
+        check(doc.removeTimeRange(0, 3 * u + 1, whole), "keys: the delete from 0 pushed nothing");
+        want = {{0, "G major"},
+                {4 * u - (3 * u + 1), "Eb major"},
+                {5 * u - (3 * u + 1), "Bb major"},
+                {6 * u - (3 * u + 1), "A minor"}};
+        if (!check(keyList(doc) == want, "keys: a delete from tick 0 did not rescue the last key"))
+            dumpKeys(keyList(doc));
+        undo->undo();
+        check(doc.smf().write() == bytes, "keys: the ripples did not all undo");
+    }
+
+    // Save and reload.
+    {
+        check(doc.setKey(u / 2, SongKey{4, true}), "keys: adding before the save failed");
+        QString saveError;
+        check(doc.save(&saveError), "keys: saving the song failed");
+        SongDocument reloaded;
+        check(reloaded.load(info, &error) && reloaded.keyAt(u / 2) == SongKey{4, true} &&
+                  reloaded.smf().write() == doc.smf().write(),
+              "keys: a saved key did not reload, or the file changed on reload");
+    }
+}
+
 // Move Track / Delete Track keep the markers (in chunk 0).
 void checkTrackOps(const SongInfo &info)
 {
@@ -617,6 +1031,11 @@ void checkTrackOps(const SongInfo &info)
     insertEvent(smf.tracks[0], textMeta(0, 0x06, "A"));
     insertEvent(smf.tracks[0], textMeta(96, 0x06, "B"));
     insertEvent(smf.tracks[1], textMeta(192, 0x06, "C"));
+    // Keys (M15): A minor in chunk 0, G major in chunk 1, and a malformed
+    // one in chunk 1 (it stays with its chunk: key edits never touch it).
+    insertEvent(smf.tracks[0], textMeta(0, 0x59, QByteArray("\x00\x01", 2)));
+    insertEvent(smf.tracks[1], textMeta(288, 0x59, QByteArray("\x01\x00", 2)));
+    insertEvent(smf.tracks[1], textMeta(300, 0x59, QByteArray("\x09\x00", 2)));
     // Chunk ends 432 / 384 / 480: the marker limit is chunk 0's (the seq
     // chunk mid2agb stretches every track to), not the latest one.
     smf.tracks[0].endTick = 432;
@@ -629,6 +1048,16 @@ void checkTrackOps(const SongInfo &info)
         return;
     const auto before = markerList(doc);
     check(before.size() == 3, "the synthetic song's markers did not read");
+    const auto keysBefore = keyList(doc);
+    check(keysBefore.size() == 2, "the synthetic song's keys did not read");
+    const auto keysInChunk0 = [&] {
+        bool ok = true;
+        for (size_t t = 1; t < doc.smf().tracks.size(); t++) {
+            for (const SmfEvent &ev : doc.smf().tracks[t].events)
+                ok = ok && !(metaIsKeySig(ev) && ev.tick == 0);
+        }
+        return ok;
+    };
     const auto allInChunk0 = [&] {
         for (size_t t = 1; t < doc.smf().tracks.size(); t++) {
             for (const SmfEvent &ev : doc.smf().tracks[t].events) {
@@ -640,6 +1069,8 @@ void checkTrackOps(const SongInfo &info)
     };
     check(doc.moveTrack(0, 2) && markerList(doc) == before && allInChunk0(),
           "moving the first track took its markers along");
+    check(keyList(doc) == keysBefore && keysInChunk0(),
+          "moving the first track took its keys along");
     doc.undoStack()->undo();
     check(doc.markerTickLimit() == 432 && !doc.setMarker(460, QStringLiteral("Late")) &&
               markerList(doc) == before && doc.smf().tracks[0].endTick == 432,
@@ -652,7 +1083,7 @@ void checkTrackOps(const SongInfo &info)
     const auto nonMarkers = [&](size_t chunk) {
         std::vector<SmfEvent> out;
         for (const SmfEvent &ev : doc.smf().tracks[chunk].events) {
-            if (!metaIsSongMarker(ev))
+            if (!metaIsSongMarker(ev) && !metaIsKeySig(ev))
                 out.push_back(ev);
         }
         return out;
@@ -665,6 +1096,13 @@ void checkTrackOps(const SongInfo &info)
     }
     doc.deleteTrack(chunk1Track);
     check(markerList(doc) == before, "deleting a track lost a marker in its chunk");
+    {
+        bool keyRescued = false;
+        for (const SmfEvent &ev : doc.smf().tracks[0].events)
+            keyRescued = keyRescued || (ev.tick == 288 && metaIsKeySig(ev));
+        check(keyList(doc) == keysBefore && keyRescued,
+              "Delete Track lost a key in its chunk, or did not move it to chunk 0");
+    }
     bool rescued = false;
     for (const SmfEvent &ev : doc.smf().tracks[0].events)
         rescued = rescued || (ev.tick == 192 && metaIsSongMarker(ev) && ev.blob == "C");
@@ -672,6 +1110,83 @@ void checkTrackOps(const SongInfo &info)
           "Delete Track did not rescue the marker into chunk 0, or touched chunk 0's events");
     doc.undoStack()->undo();
     check(markerList(doc) == before, "undoing the track delete changed the markers");
+}
+
+// Delete Track never grows chunk 0 (the build would get longer): a rescued
+// marker or key past chunk 0's end lands on it, or is dropped when one of
+// its kind already sits there. A malformed key goes with its chunk.
+void checkDeleteTrackClamp(const SongInfo &info)
+{
+    SmfFile smf;
+    smf.division = 24;
+    smf.tracks.resize(3);
+    for (int c = 0; c < 3; c++) {
+        SmfTrack &tr = smf.tracks[size_t(c)];
+        SmfEvent pc;
+        pc.status = uint8_t(0xC0 | c);
+        pc.data0 = 1;
+        tr.events.push_back(pc);
+        SmfEvent on;
+        on.tick = 0;
+        on.status = uint8_t(0x90 | c);
+        on.data0 = uint8_t(60 + c);
+        on.data1 = 100;
+        SmfEvent off = on;
+        off.tick = 48;
+        off.data1 = 0;
+        insertEvent(tr, on);
+        insertEvent(tr, off);
+    }
+    // Chunk 0 ends at 384 with a marker there; chunk 1 at 480 with
+    // markers at 400 (dropped: 384 is taken) and keys at 420 (pulled back
+    // to 384) and 450 (dropped), a malformed key at 470, and one of each
+    // inside chunk 0's span (rescued as is).
+    insertEvent(smf.tracks[0], textMeta(384, 0x06, "End"));
+    insertEvent(smf.tracks[1], textMeta(96, 0x06, "Early"));
+    insertEvent(smf.tracks[1], textMeta(400, 0x06, "Late"));
+    insertEvent(smf.tracks[1], textMeta(96, 0x59, QByteArray("\x01\x00", 2)));
+    insertEvent(smf.tracks[1], textMeta(420, 0x59, QByteArray("\xFE\x01", 2)));
+    insertEvent(smf.tracks[1], textMeta(450, 0x59, QByteArray("\x03\x00", 2)));
+    insertEvent(smf.tracks[1], textMeta(470, 0x59, QByteArray("\x0A\x00", 2)));
+    smf.tracks[0].endTick = 384;
+    smf.tracks[1].endTick = 480;
+    smf.tracks[2].endTick = 384;
+    SongInfo draft = info;
+    draft.hasCfg = false;
+    QString error;
+    SongDocument doc;
+    if (!check(doc.loadDraft(smf, draft, &error), "clamp: the synthetic song did not load"))
+        return;
+    const QByteArray bytes = doc.smf().write();
+    int chunk1Track = -1;
+    for (int t = 0; t < doc.engineTrackCount(); t++) {
+        if (doc.smfTrackFor(t) == 1)
+            chunk1Track = t;
+    }
+    if (!check(chunk1Track >= 0, "clamp: no track in chunk 1"))
+        return;
+    doc.deleteTrack(chunk1Track);
+    check(doc.smf().tracks[0].endTick == 384,
+          "clamp: Delete Track grew chunk 0 with a rescued marker or key");
+    const auto markers = markerList(doc);
+    check(markers == std::vector<std::pair<uint64_t, QString>>{{96, "Early"}, {384, "End"}} &&
+              markerEventsAt(doc, 384) == 1,
+          "clamp: Delete Track did not keep, pull back or drop the rescued markers");
+    const auto keys = keyList(doc);
+    if (!check(
+            keys == std::vector<std::pair<uint64_t, QString>>{{96, "G major"}, {384, "G minor"}} &&
+                keyEventsAt(doc, 384) == 1,
+            "clamp: Delete Track did not keep, pull back or drop the rescued keys"))
+        dumpKeys(keys);
+    bool malformedLeft = false;
+    for (const SmfTrack &track : doc.smf().tracks) {
+        for (const SmfEvent &ev : track.events)
+            malformedLeft =
+                malformedLeft || (ev.isMeta() && ev.metaType == 0x59 && !metaIsKeySig(ev));
+    }
+    check(!malformedLeft, "clamp: a malformed key outlived its deleted chunk");
+    doc.undoStack()->undo();
+    check(doc.smf().write() == bytes, "clamp: undoing the track delete did not restore the file");
 }
 
 // --------------------------------------------------------------- strip
@@ -992,10 +1507,12 @@ void checkStrip(const SongInfo &info, uint64_t bar)
         check(found && view.timeSelection().startTick == 2 * bar &&
                   view.timeSelection().endTick == verse->endTick,
               "Select region did not select the marker's region");
-        check(texts.size() == 5 && texts[0].startsWith(QStringLiteral("Add marker here")) &&
-                  texts[1].startsWith(QStringLiteral("Rename")) &&
-                  texts[2].startsWith(QStringLiteral("Delete")),
-              "the marker menu does not offer Add / Rename / Delete / Select region / Hide");
+        check(texts.size() == 6 && texts[0].startsWith(QStringLiteral("Add marker here")) &&
+                  texts[1] == QStringLiteral("Set song key…") &&
+                  texts[2].startsWith(QStringLiteral("Rename")) &&
+                  texts[3].startsWith(QStringLiteral("Delete")),
+              "the marker menu does not offer Add / Set song key / Rename / Delete / Select "
+              "region / Hide");
         view.clearTimeSelection();
 
         pickNextMenuAction(QStringLiteral("Rename"), &found);
@@ -1639,6 +2156,553 @@ void checkNavigation(const SongInfo &info, uint64_t bar)
     view.setDocument(nullptr);
 }
 
+// ------------------------------------------------------------ key chips
+
+// Live DialogAnswerers; the stray-modal watchdog (runMarkerCheck) rejects
+// any modal dialog that opens while there are none.
+int g_liveAnswerers = 0;
+
+// Answers the next modal dialog, once: fn sees it and may set it; true
+// accepts, false cancels. *seen reports that one came up. Owned by the
+// block that expects the dialog: it stops polling when the block ends, so
+// it can never answer a later dialog or write to a dead frame. Past the
+// deadline, or at the block's end, with no dialog it stops; when one was
+// expected (the positive paths) that is a harness failure.
+class DialogAnswerer
+{
+  public:
+    DialogAnswerer(std::function<bool(QDialog *)> fn, bool *seen, int deadlineMs = 15000,
+                   bool expected = true)
+        : m_fn(std::move(fn))
+        , m_seen(seen)
+        , m_deadline(deadlineMs)
+        , m_expected(expected)
+    {
+        *m_seen = false;
+        g_liveAnswerers++;
+        m_timer.setInterval(5);
+        QObject::connect(&m_timer, &QTimer::timeout, [this] { poll(); });
+        m_timer.start();
+    }
+    ~DialogAnswerer()
+    {
+        // The block that expected a dialog is done and none came.
+        if (m_live && m_expected)
+            check(false, "a dialog the harness waited for never opened");
+        stop();
+    }
+    DialogAnswerer(const DialogAnswerer &) = delete;
+    DialogAnswerer &operator=(const DialogAnswerer &) = delete;
+
+  private:
+    void stop()
+    {
+        if (!m_live)
+            return;
+        m_live = false;
+        g_liveAnswerers--;
+        m_timer.stop();
+    }
+    void poll()
+    {
+        if (!m_live)
+            return;
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            stop();
+            *m_seen = true;
+            if (m_fn(dialog))
+                dialog->accept();
+            else
+                dialog->reject();
+            return;
+        }
+        if (m_deadline.hasExpired()) {
+            stop();
+            if (m_expected)
+                check(false, "a dialog the harness waited for never opened");
+        }
+    }
+
+    std::function<bool(QDialog *)> m_fn;
+    bool *m_seen;
+    QDeadlineTimer m_deadline;
+    bool m_expected;
+    bool m_live = true;
+    QTimer m_timer;
+};
+
+// Chooses a key in the picker through its widgets: the mode radio, then
+// the tonic entry whose text starts with `tonic` and a space ("F#" and not
+// "F").
+bool pickKey(QDialog *dialog, const QString &tonic, bool minor)
+{
+    auto *combo = dialog->findChild<QComboBox *>(QStringLiteral("keyTonic"));
+    auto *radio = dialog->findChild<QRadioButton *>(minor ? QStringLiteral("keyMinor")
+                                                          : QStringLiteral("keyMajor"));
+    if (!combo || !radio)
+        return false;
+    radio->click();
+    for (int i = 0; i < combo->count(); i++) {
+        if (combo->itemText(i).startsWith(tonic + QLatin1Char(' '))) {
+            combo->setCurrentIndex(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList comboTexts(QDialog *dialog)
+{
+    QStringList out;
+    if (auto *combo = dialog->findChild<QComboBox *>(QStringLiteral("keyTonic"))) {
+        for (int i = 0; i < combo->count(); i++)
+            out << combo->itemText(i);
+    }
+    return out;
+}
+
+const songview::KeyChip *chipAt(const std::vector<songview::KeyChip> &chips, uint64_t tick)
+{
+    for (const songview::KeyChip &chip : chips) {
+        if (chip.tick == tick)
+            return &chip;
+    }
+    return nullptr;
+}
+
+// docs/markers/PLAN.md step 3 (M16), in its own standalone SongView on the
+// marker-injected song (markers at 0, 2, 4, 5, 6 and 7 bars; no keys).
+void checkKeyStrip(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "chips: the song did not load"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    int keyChanges = 0;
+    QObject::connect(&view, &SongView::currentKeyChanged, &view, [&] { keyChanges++; });
+    QStringList status;
+    QObject::connect(&view, &SongView::statusMessage, &view,
+                     [&](const QString &text) { status << text; });
+    view.setGridMinDenom(4);
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "chips: the marker strip is missing"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    const qreal dpr = strip->devicePixelRatioF();
+    const auto xOf = [&](uint64_t tick) { return view.displayX(double(tick), kGutterW, dpr); };
+    const qreal midY = strip->height() / 2.0;
+    // A chip's centre, from a layout that outlives the lookup.
+    const auto chipCenter = [&](uint64_t tick) {
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        const songview::KeyChip *chip = chipAt(chips, tick);
+        return chip ? chip->rect.center() : QPointF();
+    };
+    check(view.keySignatures().empty() && !view.currentKey() && view.keyChips().empty() &&
+              !view.keyAt(0),
+          "chips: the song already has a key");
+
+    // No key yet: the menu offers "Set song key…", which places at tick 0
+    // wherever the click was; the picker starts on C major.
+    {
+        const int before = undo->index();
+        bool found = false, seen = false;
+        QStringList texts;
+        QString title;
+        SongKey preset{99, false};
+        DialogAnswerer answer1(
+            [&](QDialog *d) {
+                title = d->windowTitle();
+                if (auto *picker = qobject_cast<KeyPickerDialog *>(d))
+                    preset = picker->key();
+                return pickKey(d, QStringLiteral("A"), true);
+            },
+            &seen);
+        pickNextMenuAction(QStringLiteral("Set song key"), &found, &texts);
+        contextMenu(strip, QPointF(xOf(3 * bar) + 5, midY));
+        check(found && seen && title == QStringLiteral("Set Song Key") &&
+                  preset == SongKey{0, false},
+              "chips: Set song key… did not open the picker on C major");
+        check(keyList(doc) == std::vector<std::pair<uint64_t, QString>>{{0, "A minor"}} &&
+                  undo->index() == before + 1,
+              "chips: Set song key… did not set A minor at tick 0 as one step");
+        check(!texts.contains(QStringLiteral("Set key here…")),
+              "chips: a keyless song offered Set key here…");
+        view.commitEditCursor(3 * bar);
+        check(view.currentKey() == SongKey{0, true} && view.keyAt(3 * bar) == SongKey{0, true},
+              "chips: the view's current key is not the song key");
+    }
+
+    // The event list names the key.
+    {
+        view.setEventListVisible(true);
+        auto *chunk = view.findChild<QComboBox *>(QStringLiteral("eventListChunk"));
+        auto *table = view.findChild<QTableView *>(QStringLiteral("eventListTable"));
+        bool named = false;
+        if (chunk && table && table->model()) {
+            const int index = chunk->findData(0);
+            chunk->setCurrentIndex(index);
+            emit chunk->activated(index); // a user's pick (setCurrentIndex alone is not)
+            QCoreApplication::processEvents();
+            const QAbstractItemModel *model = table->model();
+            for (int r = 0; r < model->rowCount() && !named; r++) {
+                for (int c = 0; c < model->columnCount(); c++)
+                    named = named || model->index(r, c).data().toString() ==
+                                         QStringLiteral("Key signature A minor");
+            }
+        }
+        check(named, "chips: the event list does not name the key signature's key");
+        view.setEventListVisible(false);
+    }
+
+    // A chip and a band at the same tick: the band's label shifts right of
+    // the chip, neither hides the other; the chip paints in its colour.
+    {
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        const std::vector<MarkerBand> bands = view.markerBands();
+        const songview::KeyChip *chip = chipAt(chips, 0);
+        const MarkerBand *intro = bandAt(bands, 0);
+        check(chips.size() == 1 && chip && !chip->rect.isEmpty() &&
+                  chip->label == QStringLiteral("Key: A minor") && chip->text == chip->label,
+              "chips: the song key's chip is not laid out with its full text");
+        if (chip && intro) {
+            check(intro->label == QStringLiteral("Intro") &&
+                      intro->labelRect.left() >= chip->rect.right() &&
+                      !intro->labelRect.intersects(chip->rect) && chip->rect.left() > intro->x0,
+                  "chips: a band label starting at a chip's tick overlaps the chip");
+            const QImage image = strip->grab().toImage();
+            const QPoint probe(int(chip->rect.left()) + 2, int(chip->rect.center().y()));
+            check(QColor(image.pixel(probe)) == themes::color(themes::Role::song_view_key_chip),
+                  "chips: a chip does not paint in the key chip colour");
+        }
+    }
+
+    // "Set key here…" on a band: the snapped tick, preset to the key in
+    // force; both spellings of an enharmonic pair on offer. Inside the
+    // long Bridge band its elided label stops short of the chip.
+    const uint64_t midBridge = 4 * bar + bar / 2;
+    {
+        const int before = undo->index();
+        bool found = false, seen = false;
+        QStringList texts, majors;
+        QString title;
+        SongKey preset{99, false};
+        DialogAnswerer answer2(
+            [&](QDialog *d) {
+                title = d->windowTitle();
+                if (auto *picker = qobject_cast<KeyPickerDialog *>(d))
+                    preset = picker->key();
+                const bool ok = pickKey(d, QStringLiteral("Eb"), false);
+                majors = comboTexts(d);
+                return ok;
+            },
+            &seen);
+        pickNextMenuAction(QStringLiteral("Set key here"), &found, &texts);
+        contextMenu(strip, QPointF(xOf(midBridge), midY));
+        check(found && seen && title == QStringLiteral("Set Key") && preset == SongKey{0, true},
+              "chips: Set key here… did not open the picker on the key in force");
+        check(doc.keyAt(midBridge) == SongKey{-3, false} && doc.findKeySig(midBridge, nullptr) &&
+                  undo->index() == before + 1,
+              "chips: Set key here… did not set the key at the snapped tick as one step");
+        // OK on an untouched picker at a new tick restates the key in
+        // force: no change, no undo step.
+        {
+            bool okSeen = false;
+            const int at = undo->index();
+            DialogAnswerer untouched([](QDialog *) { return true; }, &okSeen);
+            found = false;
+            pickNextMenuAction(QStringLiteral("Set key here"), &found);
+            contextMenu(strip, QPointF(xOf(3 * bar), midY));
+            check(found && okSeen && undo->index() == at && !doc.findKeySig(3 * bar, nullptr),
+                  "chips: an untouched Set key here… added a key equal to the key in force");
+        }
+        check(majors.contains(QStringLiteral("F# (6 sharps)")) &&
+                  majors.contains(QStringLiteral("Gb (6 flats)")) &&
+                  majors.contains(QStringLiteral("C (no sharps or flats)")) && majors.size() == 15,
+              "chips: the picker does not offer both spellings of an enharmonic pair");
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        const songview::KeyChip *chip = chipAt(chips, midBridge);
+        const std::vector<MarkerBand> bands = view.markerBands();
+        const MarkerBand *bridge = bandAt(bands, 4 * bar);
+        check(chip && bridge && !bridge->label.isEmpty() &&
+                  bridge->labelRect.right() <= chip->rect.left() &&
+                  !bridge->labelRect.intersects(chip->rect),
+              "chips: a band label runs under a chip inside its band");
+        check(chip && chip->rect.right() <= xOf(5 * bar) && chip->label != chip->text &&
+                  chip->label.endsWith(QChar(0x2026)),
+              "chips: a chip runs over the next marker's edge instead of eliding");
+    }
+
+    // A click on a chip is a band click (the cursor to the region start);
+    // a press on the chip beside a band's edge never moves the marker.
+    {
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        if (const songview::KeyChip *chip = chipAt(chips, midBridge)) {
+            view.commitEditCursor(6 * bar + 3);
+            click(strip, chip->rect.center());
+            check(view.editCursorTick() == 4 * bar,
+                  "chips: a click on a chip did not act as a band click");
+            // ... and does not focus the marker under it: Delete and F2
+            // then leave the markers (and keys) alone.
+            const auto markersBefore = markerList(doc);
+            const auto keysBefore = keyList(doc);
+            click(strip, chip->rect.center());
+            key(strip, Qt::Key_Delete);
+            if (QWidget *focus = QApplication::focusWidget(); focus && focus != strip)
+                key(focus, Qt::Key_Delete);
+            key(strip, Qt::Key_F2);
+            check(markerList(doc) == markersBefore && keyList(doc) == keysBefore &&
+                      !(strip->findChild<QLineEdit *>(QStringLiteral("markerEditor")) &&
+                        !strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"))->isHidden()),
+                  "chips: a click on a chip focused the marker under it (Delete / F2 acted)");
+        }
+        if (const songview::KeyChip *chip = chipAt(chips, 0)) {
+            const int before = undo->index();
+            drag(strip, QPointF(chip->rect.left() + 1, midY),
+                 QPointF(chip->rect.left() + 60, midY));
+            check(undo->index() == before && markerText(doc, 0) == QStringLiteral("Intro"),
+                  "chips: a drag from a chip moved the marker under it");
+        }
+    }
+
+    // A chip's menu: Change / Remove (and Hide), nothing of the band.
+    {
+        bool found = false, seen = false;
+        QStringList texts;
+        QString title;
+        SongKey preset{99, false};
+        SongKey toMinor{99, false}, back{99, false};
+        const int before = undo->index();
+        const QPointF at = chipCenter(midBridge);
+        DialogAnswerer answer3(
+            [&](QDialog *d) {
+                title = d->windowTitle();
+                auto *picker = qobject_cast<KeyPickerDialog *>(d);
+                if (!picker)
+                    return false;
+                preset = picker->key();
+                // A mode switch keeps the tonic and its flat spelling:
+                // Eb major -> Eb minor (not D# minor) -> Eb major.
+                if (auto *minor = d->findChild<QRadioButton *>(QStringLiteral("keyMinor")))
+                    minor->click();
+                toMinor = picker->key();
+                if (auto *major = d->findChild<QRadioButton *>(QStringLiteral("keyMajor")))
+                    major->click();
+                back = picker->key();
+                return pickKey(d, QStringLiteral("Gb"), false);
+            },
+            &seen);
+        pickNextMenuAction(QStringLiteral("Change key"), &found, &texts);
+        contextMenu(strip, at);
+        check(found && seen && title == QStringLiteral("Change Key") &&
+                  preset == SongKey{-3, false},
+              "chips: Change key… did not open the picker on the chip's key");
+        check(texts == QStringList{QStringLiteral("Change key…"), QStringLiteral("Remove key"),
+                                   QStringLiteral("Hide Markers")},
+              "chips: a chip's menu is not Change / Remove / Hide");
+        check(toMinor == SongKey{-6, true} && back == SongKey{-3, false},
+              "chips: the picker's mode switch lost the tonic or its flat spelling");
+        check(doc.keyAt(midBridge) == SongKey{-6, false} && undo->index() == before + 1 &&
+                  chipAt(view.keyChips(), midBridge) &&
+                  chipAt(view.keyChips(), midBridge)->text == QStringLiteral("Key: Gb major"),
+              "chips: Change key… did not change the key as one step");
+        // Cancel writes nothing.
+        seen = false;
+        DialogAnswerer answer4([&](QDialog *d) { return !pickKey(d, QStringLiteral("D"), false); },
+                               &seen);
+        pickNextMenuAction(QStringLiteral("Change key"), &found);
+        contextMenu(strip, at);
+        check(seen && undo->index() == before + 1 && doc.keyAt(midBridge) == SongKey{-6, false},
+              "chips: a cancelled picker wrote a key");
+        // Changing a key to the one in force before it is an explicit
+        // choice: written.
+        {
+            bool sameSeen = false;
+            DialogAnswerer same([](QDialog *d) { return pickKey(d, QStringLiteral("A"), true); },
+                                &sameSeen);
+            pickNextMenuAction(QStringLiteral("Change key"), &found);
+            contextMenu(strip, at);
+            check(sameSeen && undo->index() == before + 2 &&
+                      doc.keyAt(midBridge) == SongKey{0, true} &&
+                      doc.findKeySig(midBridge, nullptr),
+                  "chips: changing a key to the one in force before it was not written");
+            undo->undo();
+        }
+        // Remove.
+        pickNextMenuAction(QStringLiteral("Remove key"), &found);
+        contextMenu(strip, at);
+        check(found && !doc.findKeySig(midBridge, nullptr) && undo->index() == before + 2 &&
+                  !chipAt(view.keyChips(), midBridge),
+              "chips: Remove key did not remove the key as one step");
+        undo->undo();
+        check(doc.keyAt(midBridge) == SongKey{-6, false}, "chips: undoing Remove key failed");
+    }
+
+    // A double-click on a chip opens its picker.
+    {
+        bool seen = false;
+        QString title;
+        DialogAnswerer answer5(
+            [&](QDialog *d) {
+                title = d->windowTitle();
+                return false;
+            },
+            &seen);
+        doubleClick(strip, chipCenter(0));
+        check(seen && title == QStringLiteral("Change Key"),
+              "chips: double-clicking a chip did not open its picker");
+    }
+
+    // currentKey follows the edit cursor; currentKeyChanged fires when the
+    // key in force changes, never for a same-key crossing or a note edit.
+    {
+        view.commitEditCursor(bar);
+        keyChanges = 0;
+        view.commitEditCursor(midBridge + 1);
+        check(view.currentKey() == SongKey{-6, false} && keyChanges == 1,
+              "chips: crossing a key change did not announce the new key once");
+        view.commitEditCursor(midBridge + 2);
+        check(keyChanges == 1, "chips: a cursor move inside one key announced a change");
+        const int notesBefore = undo->index();
+        doc.addNote(0, midBridge + bar / 4, 60, uint32_t(bar / 8), 100);
+        check(undo->index() == notesBefore + 1 && keyChanges == 1,
+              "chips: a note edit announced a key change");
+        undo->undo();
+        // A same-key change at 2 bars: crossing it changes nothing.
+        doc.setKey(2 * bar, SongKey{0, true});
+        view.commitEditCursor(bar);
+        keyChanges = 0;
+        view.commitEditCursor(3 * bar);
+        check(keyChanges == 0 && view.currentKey() == SongKey{0, true},
+              "chips: crossing a change to the same key announced a change");
+        // A key edit changing the key in force: announced once.
+        doc.setKey(2 * bar, SongKey{2, false});
+        check(keyChanges == 1 && view.currentKey() == SongKey{2, false},
+              "chips: a key edit under the cursor did not announce the new key once");
+        undo->undo();
+        undo->undo();
+        check(view.currentKey() == SongKey{0, true}, "chips: undo did not restore the current key");
+    }
+
+    // Two keys a tick apart: the first chip is clipped to a bare one, the
+    // second shows in full beside it.
+    {
+        const int before = undo->index();
+        // About 10 px apart: room for a bare chip, not for any text.
+        const uint64_t gap = std::max<uint64_t>(1, uint64_t(std::lround(10.0 / view.pxPerTick())));
+        doc.setKey(6 * bar, SongKey{1, false});
+        doc.setKey(6 * bar + gap, SongKey{2, false});
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        const songview::KeyChip *a = chipAt(chips, 6 * bar);
+        const songview::KeyChip *b = chipAt(chips, 6 * bar + gap);
+        check(a && b && a->label.isEmpty() && !a->rect.isEmpty() && b->label == b->text &&
+                  a->rect.right() <= b->rect.left(),
+              "chips: a chip crowded by the next one was not cut back");
+        while (undo->index() > before)
+            undo->undo();
+    }
+
+    // Off-screen chips: laid out by tick, no rect, no text work.
+    {
+        view.zoomAroundContentX(8.0, 0.0);
+        view.goToStart();
+        std::vector<songview::KeyChip> chips = view.keyChips();
+        const songview::KeyChip *late = chipAt(chips, midBridge);
+        check(late && xOf(midBridge) > strip->width() && late->rect.isEmpty() &&
+                  late->label.isEmpty() && late->text == QStringLiteral("Key: Gb major"),
+              "chips: a chip past the right edge was laid out");
+        view.ensureTickVisible(midBridge + bar / 4);
+        chips = view.keyChips();
+        const songview::KeyChip *first = chipAt(chips, 0);
+        check(first && xOf(0) < kGutterW && first->rect.isEmpty() && first->label.isEmpty(),
+              "chips: a chip left of the timeline was laid out");
+        view.zoomAroundContentX(1.0 / 8.0, 0.0);
+        view.goToStart();
+        // Scrolled just past the song-key chip, the next marker edge still
+        // on screen: the chip is off the left edge, so no rect.
+        chips = view.keyChips();
+        const songview::KeyChip *start = chipAt(chips, 0);
+        const qreal w0 = start ? start->rect.width() : 0;
+        QScrollBar *hbar = nullptr;
+        for (QScrollBar *sb : view.findChildren<QScrollBar *>()) {
+            if (sb->orientation() == Qt::Horizontal && sb->maximum() > 0)
+                hbar = sb;
+        }
+        bool placed = false;
+        for (int v = hbar ? hbar->value() : 0; hbar && v <= hbar->maximum() && !placed; v++) {
+            hbar->setValue(v);
+            placed = xOf(0) + 2 + w0 < kGutterW - 2 && xOf(2 * bar) > kGutterW + 10;
+        }
+        chips = view.keyChips();
+        start = chipAt(chips, 0);
+        check(placed && w0 > 0 && start && start->rect.isEmpty() && start->label.isEmpty(),
+              "chips: a chip scrolled just off the left edge was laid out");
+        view.goToStart();
+    }
+
+    // Past the song end: no key there, and the status line says why.
+    {
+        const uint64_t limit = doc.markerTickLimit();
+        status.clear();
+        const int before = undo->index();
+        check(!view.editKeyAt(limit + bar) && undo->index() == before && !status.isEmpty() &&
+                  status.last().contains(QStringLiteral("end of the song")),
+              "chips: a key past the song end was not refused with a message");
+    }
+
+    // A locked song: no key items, no picker.
+    {
+        doc.setLocked(true);
+        bool found = true;
+        QStringList texts;
+        pickNextMenuAction(QStringLiteral("Set key"), &found, &texts);
+        contextMenu(strip, QPointF(xOf(3 * bar), midY));
+        check(!found && !texts.contains(QStringLiteral("Set key here…")),
+              "chips: a locked song offered Set key here…");
+        texts.clear();
+        const QPointF at = chipCenter(0);
+        pickNextMenuAction(QStringLiteral("Change key"), &found, &texts);
+        contextMenu(strip, at);
+        check(!found && !texts.contains(QStringLiteral("Remove key")),
+              "chips: a locked song's chip offered Change / Remove");
+        bool seen = false;
+        DialogAnswerer answer6([](QDialog *) { return false; }, &seen, 300, false);
+        doubleClick(strip, at);
+        QElapsedTimer wait;
+        wait.start();
+        while (wait.elapsed() < 400)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        check(!seen, "chips: a locked song's chip double-click opened the key picker");
+        seen = false;
+        DialogAnswerer answer7([](QDialog *d) { return pickKey(d, QStringLiteral("D"), false); },
+                               &seen, 1000, false);
+        const int before = undo->index();
+        const bool wrote = view.editKeyAt(0);
+        check(!wrote && doc.keyAt(0) == SongKey{0, true} && undo->index() == before,
+              "chips: a locked song's editKeyAt opened the picker or wrote a key");
+        wait.restart();
+        while (wait.elapsed() < 1100)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        check(!seen, "chips: a locked song opened the key picker");
+        doc.setLocked(false);
+    }
+}
+
 } // namespace
 
 bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songLabel)
@@ -1681,6 +2745,59 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
           "the strip's own Hide did not uncheck View → Markers");
     m_markersAction->trigger();
     QCoreApplication::processEvents();
+
+    // Song Settings' Key row (M16): the tick-0 key, written with the flags
+    // as one undo step; None removes it; a locked song's row is disabled.
+    {
+        SongDocument &doc = m_active->doc;
+        QUndoStack *undo = doc.undoStack();
+        const int before = undo->index();
+        const QByteArray bytes = doc.smf().write();
+        const SongCfg cfg = doc.cfg();
+        const auto answer = [&](const QString &choose, QString *shown, bool *enabled) {
+            bool seen = false;
+            DialogAnswerer answer8(
+                [&, choose, shown, enabled](QDialog *d) {
+                    auto *combo = d->findChild<QComboBox *>(QStringLiteral("songKey"));
+                    if (!qobject_cast<SongSettingsDialog *>(d) || !combo)
+                        return false;
+                    *shown = combo->currentText();
+                    *enabled = combo->isEnabled();
+                    combo->setCurrentIndex(combo->findText(choose));
+                    return combo->currentText() == choose;
+                },
+                &seen);
+            openSongSettings();
+            return seen;
+        };
+        QString shown;
+        bool enabled = false;
+        check(answer(QStringLiteral("E minor"), &shown, &enabled) &&
+                  shown == QStringLiteral("None") && enabled,
+              "Song Settings did not show a keyless song's key as None");
+        DocKeySig start;
+        check(doc.findKeySig(0, &start) && start.key == SongKey{1, true} &&
+                  undo->index() == before + 1 && doc.cfg().rawFlags == cfg.rawFlags,
+              "Song Settings did not set the tick-0 key as one step");
+        check(answer(QStringLiteral("None"), &shown, &enabled) &&
+                  shown == QStringLiteral("E minor") && !doc.findKeySig(0, nullptr) &&
+                  undo->index() == before + 2,
+              "Song Settings did not show the song key, or None did not remove it");
+        undo->undo();
+        check(doc.keyAt(0) == SongKey{1, true}, "undoing Song Settings' key removal failed");
+        undo->undo();
+        check(doc.smf().write() == bytes && undo->index() == before,
+              "undoing Song Settings' key did not restore the file");
+        // Unchanged: nothing pushed.
+        check(answer(QStringLiteral("None"), &shown, &enabled) && undo->index() == before,
+              "an unchanged Song Settings pushed a command");
+        doc.setLocked(true);
+        answer(QStringLiteral("A minor"), &shown, &enabled);
+        check(!enabled && !doc.findKeySig(0, nullptr) && undo->index() == before,
+              "a locked song's Key row was editable or wrote a key");
+        doc.setLocked(false);
+    }
+
     if (m_audioOk)
         m_audio.holdDeviceForTest(false);
     return g_failures == 0;
@@ -1744,10 +2861,34 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     SmfFile reread;
     SmfFile::read(bytes, &reread, &error);
 
+    // A modal dialog with nobody to answer it would hang the harness (an
+    // answerer that expired first on a slow machine, or a dialog that should
+    // never have opened): after 2 s it is rejected and the run fails.
+    QTimer watchdog;
+    int strayPolls = 0;
+    watchdog.setInterval(100);
+    QObject::connect(&watchdog, &QTimer::timeout, [&strayPolls] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || g_liveAnswerers > 0) {
+            strayPolls = 0;
+            return;
+        }
+        if (++strayPolls < 20)
+            return;
+        strayPolls = 0;
+        std::fprintf(stderr, "  stray dialog \"%s\"\n", qUtf8Printable(dialog->windowTitle()));
+        check(false, "a modal dialog opened with no harness answer waiting");
+        dialog->reject();
+    });
+    watchdog.start();
+
     QElapsedTimer timer;
     timer.start();
     checkDocument(*info, reread, bytes, bar);
     checkTrackOps(*info);
+    checkDeleteTrackClamp(*info);
+    checkKeyType();
+    checkKeyDocument(*info, reread, bar);
     // The strip runs on the file as injected (checkDocument saved one more
     // marker; put the original back).
     {
@@ -1757,6 +2898,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel)
     }
     checkStrip(*info, bar);
     checkNavigation(*info, bar);
+    checkKeyStrip(*info, bar);
     {
         MainWindow window;
         window.show();

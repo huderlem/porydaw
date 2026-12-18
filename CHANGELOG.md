@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    - `Ctrl`+double-click a marker to select its whole region.
    - Step between markers with *Go to Previous Marker* and *Go to Next Marker*. They have no keys by default; set them in `Settings -> Keyboard Shortcuts`.
    - Hide the row with `View -> Markers`.
+   - Set the song's key by right-clicking the row (or in Song Settings). Key changes partway through the song show as tags in the row. Keys are saved in the `.mid` file as standard MIDI key signatures.
 
 ## [1.4.0] - 2026-10-31
 

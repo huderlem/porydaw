@@ -374,6 +374,35 @@ void checkDerivedThemes(Reporter &reporter)
                   "a dark derived marker band is lost or unreadable");
     markerLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
                   "a light derived marker band is lost or unreadable");
+    // A key chip (M16): its outline stands off the band and the chip, and
+    // its text reads on the chip. The outline carries it where the fill is
+    // close to the band.
+    auto keyChipLegible = [&](const themes::Theme &theme, const char *what) {
+        const auto band = theme.color(themes::Role::song_view_marker_band);
+        const auto chrome = theme.color(themes::Role::song_view_timeline_chrome_background);
+        const auto fill = theme.color(themes::Role::song_view_key_chip);
+        const auto border = theme.color(themes::Role::song_view_key_chip_border);
+        const auto text = theme.color(themes::Role::song_view_primary_text);
+        const bool ok = themes::contrastRatio(border, band) >= 1.5 &&
+                        themes::contrastRatio(border, chrome) >= 1.5 &&
+                        themes::contrastRatio(border, fill) >= 1.5 &&
+                        themes::contrastRatio(text, fill) >= 4.5 && fill != band;
+        if (!ok)
+            std::fprintf(stderr,
+                         "  chip/band %.2f border/band %.2f border/chrome %.2f border/chip %.2f "
+                         "text/chip %.2f\n",
+                         themes::contrastRatio(fill, band), themes::contrastRatio(border, band),
+                         themes::contrastRatio(border, chrome), themes::contrastRatio(border, fill),
+                         themes::contrastRatio(text, fill));
+        reporter.check(ok, what);
+    };
+    keyChipLegible(themes::vanilla(), "a Vanilla key chip is lost or unreadable");
+    keyChipLegible(themes::darkNeutralHigh(), "a Dark Neutral High key chip is lost or unreadable");
+    keyChipLegible(themes::immaterial(), "an Immaterial key chip is lost or unreadable");
+    keyChipLegible(themes::derive(QColor("#2B2D31"), QColor("#66CCFF")),
+                   "a dark derived key chip is lost or unreadable");
+    keyChipLegible(themes::derive(QColor("#F2F2F2"), QColor("#0055AA")),
+                   "a light derived key chip is lost or unreadable");
     // The CPU dock: its status inks read on the window and on the status
     // bar's value field, the history's line on the chart's recessed
     // surface, and the track and the card stand apart from the window.

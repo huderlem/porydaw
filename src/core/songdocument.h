@@ -13,6 +13,7 @@
 #include "core/noteid.h"
 #include "core/ripplescope.h"
 #include "core/smf.h"
+#include "core/songkey.h"
 #include "project/decompproject.h"
 
 class MidiTimeline;
@@ -43,6 +44,10 @@ bool nameIsLoopMarker(const QString &name);
 bool metaIsLoopCommand(const SmfEvent &ev);
 // A song marker event: a Marker meta (0x06) that is not a loop command.
 bool metaIsSongMarker(const SmfEvent &ev);
+// A song key event (docs/markers/PLAN.md M15): a Key Signature meta (0x59)
+// whose payload SongKey::fromMetaPayload reads. Malformed ones (wrong length,
+// sf outside -7..7, mi above 1) are not keys: every key edit leaves them be.
+bool metaIsKeySig(const SmfEvent &ev);
 
 // Maps every pre-mutation SMF chunk and engine slot to its post-mutation
 // owner (tracksRemapped). A value of -1 means the old owner was deleted or
@@ -108,6 +113,16 @@ struct DocMarker {
     size_t index = 0;
     uint64_t tick = 0;
     QString text; // the payload as Latin-1, trimmed (never a loop command)
+};
+
+// A key change (docs/markers/PLAN.md M15): a Key Signature meta (0x59)
+// setting the song key from its tick until the next one. Same staleness
+// rule as DocNote.
+struct DocKeySig {
+    int smfTrack = -1;
+    size_t index = 0;
+    uint64_t tick = 0;
+    SongKey key;
 };
 
 // Why a label can't be written as a marker (SongDocument::markerTextError).
@@ -210,6 +225,14 @@ class SongDocument : public QObject
     // take every one at the tick.
     std::vector<DocMarker> markers() const;
     bool findMarker(uint64_t tick, DocMarker *out) const;
+    // Song keys (docs/markers/PLAN.md M15), sorted by tick, one per tick:
+    // the valid Key Signature metas (metaIsKeySig) from any chunk; when
+    // several share a tick, the last in chunk and event order is the one
+    // read and changed. keyAt is the key in force at tick: the latest at
+    // or before it, nullopt before the first (or with none: no key).
+    std::vector<DocKeySig> keySignatures() const;
+    bool findKeySig(uint64_t tick, DocKeySig *out) const;
+    std::optional<SongKey> keyAt(uint64_t tick) const;
 
     // Edits. Each call pushes one undoable command and emits documentChanged.
     void addNote(int engineTrack, uint64_t tick, uint8_t key, uint32_t duration, uint8_t velocity);
@@ -373,11 +396,15 @@ class SongDocument : public QObject
     // vanishing (unless a point shifts onto that seam from endTick anyway).
     // tracks ripple notes plus every non-note channel event of the track;
     // wholeSong — the all-tracks cut — ignores tracks/lanes and ripples
-    // every engine track plus the global rows: tempo, time signatures and
-    // song markers (value streams, as above), loop markers and other metas
-    // (moved to the seam, never deleted), and each chunk's end-of-track
-    // tick, so the song itself gets shorter. One
-    // undoable command; returns false when nothing would change.
+    // every engine track plus the global rows: tempo, time signatures, song
+    // markers and song keys (value streams, as above), loop markers and
+    // other metas (moved to the seam, never deleted), and each chunk's
+    // end-of-track tick, so the song itself gets shorter. Song markers and
+    // keys rescue nothing when the cut reaches the song end (no region runs
+    // on past it), and a rescued key equal to the key in force just before
+    // the cut is dropped instead (it would restate the key); a key exactly
+    // at the cut's end only shifts. One undoable command; returns false
+    // when nothing would change.
     using RippleScope = ::RippleScope;
     bool removeTimeRange(uint64_t startTick, uint64_t endTick, const RippleScope &scope);
     // Ripple insert (time-selection "Insert empty space", the insert-space
@@ -457,6 +484,16 @@ class SongDocument : public QObject
     bool moveMarker(uint64_t fromTick, uint64_t toTick);
     bool deleteMarker(uint64_t tick);
 
+    // Key edits (docs/markers/PLAN.md M15, M16), one undo entry each; each
+    // returns whether it pushed one. setKey changes the key already at the
+    // tick in place (its chunk and spot in the tick group kept; the same
+    // key pushes nothing) or adds a Key Signature meta in the first chunk,
+    // refused past markerTickLimit for the reason markers are (a key must
+    // never change the build). deleteKey removes every valid key at the
+    // tick; malformed 0x59 metas are never touched.
+    bool setKey(uint64_t tick, const SongKey &key);
+    bool deleteKey(uint64_t tick);
+
     // Set the time signature at a tick: modifies the winning 0x58 meta
     // already there (keeping its chunk and metronome bytes), or inserts a
     // new one in the seq chunk, like tempo and loop markers. moveTimeSig
@@ -483,8 +520,10 @@ class SongDocument : public QObject
     int duplicateTrack(int engineTrack);
     // Removes the track's chunk — except chunk 0 (the seq chunk mid2agb
     // reads tempo/timesig/loop from), which only has its channel events
-    // stripped; a winning loop marker, time signatures and song markers
-    // inside a removed chunk are moved to chunk 0 so they survive.
+    // stripped; a winning loop marker, time signatures, song markers and
+    // song keys inside a removed chunk are moved to chunk 0 so they survive
+    // (markers and keys past chunk 0's end land on it, or are dropped when
+    // one of their kind is already there).
     void deleteTrack(int engineTrack);
     // Fold one track into another, one undo entry: the source's channel
     // events on its OWN channel (duplicateTrack's rule) land in the
@@ -507,7 +546,7 @@ class SongDocument : public QObject
     // Reorder: the track lands at the target track's engine slot. The
     // track's chunk moves, events untouched — AGB track order is chunk
     // order — and when the move displaces chunk 0, the seq globals (tempo,
-    // time signatures, loop markers, and the song markers with them) migrate
+    // time signatures, loop markers, and the song markers and keys with them) migrate
     // to the new first chunk, where mid2agb and the tempo lane read them.
     // Returns true when a command was
     // pushed (false: no-op or unmapped slot).

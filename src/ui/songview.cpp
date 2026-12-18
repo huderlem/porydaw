@@ -72,6 +72,7 @@
 #include "core/songdocument.h"
 #include "ui/eventlistview.h"
 #include "ui/keymap.h"
+#include "ui/keypickerdialog.h"
 #include "ui/playheadoverlay.h"
 
 namespace lyt = ::layout;
@@ -8658,10 +8659,22 @@ class MarkerStrip : public TimelineSurface
 
     // The layout paint and hit-testing share (SongView::markerBands): the
     // document's markers, with the one being dragged at its live tick.
-    std::vector<MarkerBand> bands() const
+    std::vector<MarkerBand> bands() const { return layout().bands; }
+    // The key chips (SongView::keyChips), laid out with the bands.
+    std::vector<KeyChip> chips() const { return layout().chips; }
+
+    struct StripLayout {
+        std::vector<MarkerBand> bands;
+        std::vector<KeyChip> chips;
+    };
+
+    const StripLayout &layout() const
     {
-        if (!m_sv->timeline())
-            return {};
+        if (!m_sv->timeline()) {
+            m_layoutValid = false;
+            m_layout = StripLayout();
+            return m_layout;
+        }
         // Paint and every hover ask: reuse the layout while nothing it
         // depends on moved.
         const LayoutKey key{m_markersVersion,
@@ -8677,13 +8690,80 @@ class MarkerStrip : public TimelineSurface
                             font()};
         if (m_layoutValid && key == m_layoutKey)
             return m_layout;
-        m_layout = computeBands();
+        m_layout.chips = computeChips();
+        m_layout.bands = computeBands(m_layout.chips);
         m_layoutKey = key;
         m_layoutValid = true;
         return m_layout;
     }
 
-    std::vector<MarkerBand> computeBands() const
+    // The key chips (docs/markers/PLAN.md M16): each just right of the band
+    // edge at its tick, a pixel inside the row, as wide as "Key: A minor";
+    // the next chip or marker edge clips it (elided, then bare), so a chip
+    // never hides where another region starts. Off-screen chips keep their
+    // tick but skip the font work.
+    std::vector<KeyChip> computeChips() const
+    {
+        std::vector<KeyChip> out;
+        const std::vector<DocKeySig> &keys = m_sv->keySignatures();
+        if (keys.empty())
+            return out;
+        std::vector<uint64_t> markTicks; // the bands' edges, a dragged one live
+        for (const DocMarker &marker : m_sv->markers())
+            markTicks.push_back(m_dragging && marker.tick == m_dragFrom ? m_dragTick : marker.tick);
+        std::sort(markTicks.begin(), markTicks.end());
+        const qreal dpr = devicePixelRatioF();
+        const qreal px = lyt::singlePixel();
+        const qreal pad = lyt::space(Space::One);
+        const qreal top = px;
+        const qreal chipH = std::max(qreal(0), height() - 3 * px); // inside the bottom line
+        std::optional<QFontMetricsF> fm;
+        const QString ellipsis(QChar(0x2026));
+        for (size_t i = 0; i < keys.size(); i++) {
+            KeyChip chip;
+            chip.tick = keys[i].tick;
+            chip.key = keys[i].key;
+            chip.text = SongView::tr("Key: %1").arg(keys[i].key.name());
+            out.push_back(chip);
+            const qreal x = m_sv->displayX(double(chip.tick), kGutterW, dpr) + 2 * px;
+            // Room up to the next chip or marker edge, whichever is first.
+            uint64_t next = UINT64_MAX;
+            if (i + 1 < keys.size())
+                next = keys[i + 1].tick;
+            const auto mark = std::upper_bound(markTicks.begin(), markTicks.end(), chip.tick);
+            if (mark != markTicks.end())
+                next = std::min(next, *mark);
+            const qreal avail = next != UINT64_MAX
+                                    ? m_sv->displayX(double(next), kGutterW, dpr) - px - x
+                                    : qreal(width()) + 1e6;
+            if (x >= width() || avail <= 0 || x + avail <= kGutterW)
+                continue;
+            if (!fm)
+                fm.emplace(labelFont());
+            KeyChip &laid = out.back();
+            qreal w = fm->horizontalAdvance(chip.text) + 2 * pad;
+            if (w <= avail) {
+                laid.label = chip.text;
+            } else {
+                const QString elided =
+                    fm->elidedText(chip.text, Qt::ElideRight, std::max(qreal(0), avail - 2 * pad));
+                if (!elided.isEmpty() && elided != ellipsis) {
+                    laid.label = elided;
+                    w = std::min(avail, fm->horizontalAdvance(elided) + 2 * pad);
+                } else {
+                    w = std::min(avail, 2 * pad);
+                }
+            }
+            if (x + w <= kGutterW) {
+                laid.label.clear();
+                continue;
+            }
+            laid.rect = QRectF(x, top, w, chipH);
+        }
+        return out;
+    }
+
+    std::vector<MarkerBand> computeBands(const std::vector<KeyChip> &chips) const
     {
         std::vector<MarkerBand> out;
         std::vector<std::pair<uint64_t, QString>> marks;
@@ -8714,8 +8794,21 @@ class MarkerStrip : public TimelineSurface
             MarkerBand &laid = out.back();
             // The label sticks to the timeline's left edge while the band
             // starts off-screen; the last one may run past the song end.
-            const qreal left = std::max(band.x0, qreal(kGutterW)) + inset;
-            const qreal right = (last ? qreal(width()) : band.x1) - inset;
+            qreal left = std::max(band.x0, qreal(kGutterW)) + inset;
+            qreal right = (last ? qreal(width()) : band.x1) - inset;
+            // Key chips (M16) and labels never hide each other: a chip over
+            // the label's start pushes it right, the next chip ends it.
+            for (const KeyChip &chip : chips) {
+                if (chip.rect.isEmpty())
+                    continue;
+                if (chip.rect.left() <= left) {
+                    if (chip.rect.right() + inset > left)
+                        left = chip.rect.right() + inset;
+                } else {
+                    right = std::min(right, chip.rect.left() - inset);
+                    break;
+                }
+            }
             QString shown = band.text;
             for (QChar &c : shown) {
                 if (c.unicode() < 0x20 || (c.unicode() >= 0x7F && c.unicode() < 0xA0))
@@ -8862,6 +8955,31 @@ class MarkerStrip : public TimelineSurface
                 p.drawRect(QRectF(band.x0 + px / 2, px / 2, right - band.x0 - px, bandBottom - px));
             }
         }
+        // Key chips (M16): over the bands, just right of their edges.
+        const std::vector<KeyChip> keyChips = chips();
+        if (!keyChips.empty()) {
+            p.save();
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setFont(labelFont());
+            const QColor chipFill = themes::color(themes::Role::song_view_key_chip);
+            const QColor chipBorder = themes::color(themes::Role::song_view_key_chip_border);
+            const QColor chipText = themes::color(themes::Role::song_view_primary_text);
+            const qreal pad = lyt::space(Space::One);
+            for (const KeyChip &chip : keyChips) {
+                if (chip.rect.isEmpty())
+                    continue;
+                p.setPen(QPen(chipBorder, px));
+                p.setBrush(chipFill);
+                const QRectF box = chip.rect.adjusted(px / 2, px / 2, -px / 2, -px / 2);
+                p.drawRoundedRect(box, 2 * px, 2 * px);
+                if (!chip.label.isEmpty()) {
+                    p.setPen(chipText);
+                    p.drawText(chip.rect.adjusted(pad, 0, -pad, 0),
+                               Qt::AlignVCenter | Qt::AlignLeft, chip.label);
+                }
+            }
+            p.restore();
+        }
         // A new marker being named: its edge, dashed, where it will land.
         if (editing() && m_editNew) {
             QPen pen(edge, px);
@@ -8885,7 +9003,12 @@ class MarkerStrip : public TimelineSurface
             event->position().x() < kGutterW)
             return;
         const std::vector<MarkerBand> layout = bands();
-        const int edge = hitEdge(layout, event->position());
+        // A key chip covers the edge beside it: a press there is a band
+        // click (M16: a chip never swallows navigation), never a move, and
+        // never focuses the marker under it (F2 / Delete would then act on
+        // a marker the user did not click).
+        const bool onChip = chipAt(chips(), event->position()) >= 0;
+        const int edge = onChip ? -1 : hitEdge(layout, event->position());
         m_pressPos = event->position();
         if (edge >= 0 && editable()) {
             m_dragging = true;
@@ -8897,8 +9020,9 @@ class MarkerStrip : public TimelineSurface
             return;
         }
         const int band = edge >= 0 ? edge : bandAt(layout, event->position());
-        if (band >= 0) {
+        if (band >= 0)
             armClick(layout[size_t(band)].tick);
+        if (band >= 0 && !onChip) {
             focusMarker(layout[size_t(band)].tick);
         } else {
             if (m_hasFocusMarker) {
@@ -8936,7 +9060,8 @@ class MarkerStrip : public TimelineSurface
             return;
         }
         const std::vector<MarkerBand> layout = bands();
-        const bool overEdge = editable() && hitEdge(layout, event->position()) >= 0;
+        const bool overEdge = editable() && chipAt(chips(), event->position()) < 0 &&
+                              hitEdge(layout, event->position()) >= 0;
         setCursor(overEdge ? Qt::SplitHCursor : Qt::ArrowCursor);
         const QString tip = toolTipAt(layout, event->position());
         if (tip.isEmpty())
@@ -8980,9 +9105,11 @@ class MarkerStrip : public TimelineSurface
             event->position().x() < kGutterW)
             return;
         const std::vector<MarkerBand> layout = bands();
+        const std::vector<KeyChip> keyChips = chips();
+        const int chip = chipAt(keyChips, event->position());
         if (event->modifiers() & Qt::ControlModifier) {
             // Ctrl+double-click: Select region (also on a locked song).
-            int band = hitEdge(layout, event->position());
+            int band = chip >= 0 ? -1 : hitEdge(layout, event->position());
             if (band < 0)
                 band = bandAt(layout, event->position());
             if (band >= 0)
@@ -8991,6 +9118,11 @@ class MarkerStrip : public TimelineSurface
         }
         if (!editable())
             return;
+        if (chip >= 0) {
+            // A chip's double-click changes its key (M16).
+            m_sv->editKeyAt(keyChips[size_t(chip)].tick);
+            return;
+        }
         int hit = hitEdge(layout, event->position());
         if (hit < 0) {
             for (size_t i = 0; i < layout.size(); i++) {
@@ -9021,8 +9153,10 @@ class MarkerStrip : public TimelineSurface
         const QPointF pos = event->pos();
         const bool onTimeline = pos.x() >= kGutterW;
         const std::vector<MarkerBand> layout = bands();
-        int hit = onTimeline ? hitEdge(layout, pos) : -1;
-        if (hit < 0 && onTimeline)
+        const std::vector<KeyChip> keyChips = chips();
+        const int chip = onTimeline ? chipAt(keyChips, pos) : -1;
+        int hit = onTimeline && chip < 0 ? hitEdge(layout, pos) : -1;
+        if (hit < 0 && onTimeline && chip < 0)
             hit = bandAt(layout, pos);
         const uint64_t addTick =
             onTimeline ? m_sv->snapTick(m_sv->tickAtContentX(pos.x() - kGutterW)) : 0;
@@ -9030,9 +9164,25 @@ class MarkerStrip : public TimelineSurface
         QMenu menu(this);
         menu.setObjectName(QStringLiteral("markerStripMenu"));
         QAction *add = nullptr;
-        if (onTimeline && canEdit) {
+        QAction *setKey = nullptr;
+        QAction *changeKey = nullptr;
+        QAction *removeKey = nullptr;
+        // With no key yet the first one is the song key, at tick 0 (M16).
+        const bool songKey = m_sv->keySignatures().empty();
+        const uint64_t keyTick = songKey ? 0 : addTick;
+        if (chip >= 0) {
+            // A chip's own menu: its key, nothing of the band under it.
+            if (canEdit) {
+                changeKey = menu.addAction(SongView::tr("Change key…"));
+                removeKey = menu.addAction(SongView::tr("Remove key"));
+            }
+        } else if (onTimeline && canEdit) {
             add = menu.addAction(SongView::tr("Add marker here…"));
             add->setEnabled(!markerAt(addTick) && doc && addTick <= doc->markerTickLimit());
+            setKey = menu.addAction(songKey ? SongView::tr("Set song key…")
+                                            : SongView::tr("Set key here…"));
+            setKey->setEnabled(
+                doc && (keyTick <= doc->markerTickLimit() || doc->findKeySig(keyTick, nullptr)));
         }
         QAction *rename = nullptr;
         QAction *remove = nullptr;
@@ -9060,6 +9210,12 @@ class MarkerStrip : public TimelineSurface
             return;
         if (chosen == add)
             beginEdit(addTick);
+        else if (chosen == setKey)
+            m_sv->editKeyAt(keyTick);
+        else if (chosen == changeKey)
+            m_sv->editKeyAt(keyChips[size_t(chip)].tick);
+        else if (chosen == removeKey && doc)
+            doc->deleteKey(keyChips[size_t(chip)].tick);
         else if (chosen == rename)
             beginEdit(hitTick);
         else if (chosen == remove && doc)
@@ -9218,12 +9374,29 @@ class MarkerStrip : public TimelineSurface
         return -1;
     }
 
+    // The key chip under pos, -1 for none.
+    int chipAt(const std::vector<KeyChip> &keyChips, QPointF pos) const
+    {
+        if (pos.x() < kGutterW)
+            return -1;
+        for (size_t i = keyChips.size(); i-- > 0;) {
+            if (keyChips[i].rect.contains(pos))
+                return int(i);
+        }
+        return -1;
+    }
+
     QString toolTipAt(const std::vector<MarkerBand> &layout, QPointF pos) const
     {
         if (pos.x() < kGutterW) {
             return editable() ? SongView::tr("Markers: double-click to add one · drag an edge to "
                                              "move it · right-click for more")
                               : QString();
+        }
+        const std::vector<KeyChip> keyChips = chips();
+        if (const int chip = chipAt(keyChips, pos); chip >= 0) {
+            const KeyChip &c = keyChips[size_t(chip)];
+            return editable() ? SongView::tr("%1 · double-click to change").arg(c.text) : c.text;
         }
         const int band = bandAt(layout, pos);
         if (band < 0)
@@ -9326,7 +9499,7 @@ class MarkerStrip : public TimelineSurface
     uint64_t m_markersVersion = 0; // bumped by markersChanged
     mutable bool m_layoutValid = false;
     mutable LayoutKey m_layoutKey{};
-    mutable std::vector<MarkerBand> m_layout;
+    mutable StripLayout m_layout;
 };
 
 // ---------------------------------------------------------- VoicePickerDialog
@@ -10362,7 +10535,8 @@ void SongView::refreshMarkers()
                         return a.tick == b.tick && a.text == b.text;
                     });
     m_markers = std::move(markers);
-    m_markerStrip->markersChanged();
+    m_keys = m_document ? m_document->keySignatures() : std::vector<DocKeySig>();
+    m_markerStrip->markersChanged(); // the chips are laid out with the bands
     updateCurrentMarker(/*force=*/listChanged);
 }
 
@@ -10387,8 +10561,30 @@ const DocMarker *SongView::currentMarker() const
                : nullptr;
 }
 
+std::optional<SongKey> SongView::keyAt(uint64_t tick) const
+{
+    const auto after =
+        std::upper_bound(m_keys.begin(), m_keys.end(), tick,
+                         [](uint64_t t, const DocKeySig &sig) { return t < sig.tick; });
+    if (after == m_keys.begin())
+        return std::nullopt;
+    return std::prev(after)->key;
+}
+
+void SongView::updateCurrentKey()
+{
+    const std::optional<SongKey> key =
+        m_timeline ? keyAt(markerPositionTick()) : std::optional<SongKey>();
+    // The value is the identity: what a key-aware display shows.
+    if (key == m_currentKey)
+        return;
+    m_currentKey = key;
+    emit currentKeyChanged();
+}
+
 void SongView::updateCurrentMarker(bool force)
 {
+    updateCurrentKey(); // the same position, the same callers
     int current = -1;
     if (m_timeline && !m_markers.empty()) {
         const uint64_t at = markerPositionTick();
@@ -10500,6 +10696,37 @@ void SongView::setMarkersVisible(bool visible)
 std::vector<songview::MarkerBand> SongView::markerBands() const
 {
     return m_markerStrip->bands();
+}
+
+std::vector<songview::KeyChip> SongView::keyChips() const
+{
+    return m_markerStrip->chips();
+}
+
+bool SongView::editKeyAt(uint64_t tick)
+{
+    if (!m_document || m_document->isLocked() || !m_timeline)
+        return false;
+    DocKeySig existing;
+    const bool change = m_document->findKeySig(tick, &existing);
+    if (!change && tick > m_document->markerTickLimit()) {
+        announce(tr("Keys can't go past the end of the song."));
+        return false;
+    }
+    const SongKey initial = change ? existing.key : keyAt(tick).value_or(SongKey{});
+    const QString title = change                        ? tr("Change Key")
+                          : m_keys.empty() && tick == 0 ? tr("Set Song Key")
+                                                        : tr("Set Key");
+    KeyPickerDialog picker(title, initial, this);
+    if (picker.exec() != QDialog::Accepted || !m_document || m_document->isLocked())
+        return false;
+    // A new key equal to the one already in force would only restate it (an
+    // untouched picker is preset to it): no change. For an existing key,
+    // keyAt is that key itself, so this is just "unchanged"; changing it to
+    // match the key before it is the user's explicit choice and is written.
+    if (keyAt(tick) == picker.key())
+        return false;
+    return m_document->setKey(tick, picker.key());
 }
 
 uint64_t SongView::markerSongEndTick() const

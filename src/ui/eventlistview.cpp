@@ -217,6 +217,11 @@ QString metaSummary(const SmfEvent &ev)
         return EventListView::tr("Time signature %1")
             .arg(midiTimeSigLabel(uint8_t(ev.blob[0]), uint8_t(ev.blob[1])));
     }
+    if (ev.metaType == 0x59) {
+        // A malformed payload stays "Key signature": it is no song key.
+        if (const std::optional<SongKey> key = SongKey::fromMetaPayload(ev.blob))
+            return EventListView::tr("Key signature %1").arg(key->name());
+    }
     if (ev.metaType >= 0x01 && ev.metaType <= 0x07) {
         QString text = QStringLiteral("%1 %2").arg(name, blobDisplayText(ev));
         // mid2agb's loop markers deserve a callout: they are plain text metas.
