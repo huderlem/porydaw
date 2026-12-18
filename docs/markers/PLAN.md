@@ -1,0 +1,113 @@
+# Markers — plan
+
+A marker strip under the ruler for labelling parts of a song ("Verse A",
+"Am7", "turnaround"), with extra behavior when a label is a chord symbol.
+Direction agreed with the user 2026-12-18: one strip, free plain text,
+chord-aware extras on top, plus a song key and Roman numerals. Decisions
+M1–M19 CONFIRMED by the user 2026-12-18 ("drive to completion").
+
+## 1. Background
+
+- Text metas already round-trip through the `.mid` byte-conservatively and
+  show in the event list; they have no timeline UI.
+- mid2agb acts only on text that is exactly `[`, `]`, `][` or `:`
+  (`smfTextIsMarker`, src/core/smf.cpp). Any other text is ignored, so
+  markers never change the built song.
+- mid2agb skips every meta except end-of-track, tempo and time signature
+  (tools/mid2agb/midi.cpp `default: SkipEventData()`), so a Key Signature
+  meta (0x59) is inert in the build too. Verified 2026-12-18.
+- Loop markers live in the ruler's bold top row (`TimeRuler`,
+  src/ui/songview.cpp) and are edited through `SongDocument::setLoopTick`.
+- `AudioEngine::previewNoteTimed` already stacks timed previews
+  polyphonically (the band-sweep chord preview), through the live engine.
+
+## 2. Decisions
+
+| # | Topic | Decision |
+|---|---|---|
+| M1 | Storage | A marker is a standard **MIDI Marker meta (0x06)** in the conductor chunk. No sidecar data. Markers written by other DAWs appear in the strip with no import step. Other text metas (0x01 text, lyrics, cue points) are not markers and stay event-list only. |
+| M2 | Model | A marker is a **point with text**. Its region runs to the next marker (or the song end). The span before the first marker is unlabelled. At most one marker per tick: adding at an occupied tick edits the existing one. |
+| M3 | Text rules | Free text, trimmed, 1–64 characters, Latin-1 printable only (what every reader in the code base decodes). The four mid2agb strings `[`, `]`, `][`, `:` are refused with a status message. Existing 0x06 metas that break these rules still display, read-only text until renamed. |
+| M4 | Strip | A new fixed-height row directly under the ruler, scrolling and zooming with it. Each region paints as a band with its label elided to fit; a band too narrow for any text shows only its left edge tick. View → Markers toggles the row (QSettings, app-wide, default on). |
+| M5 | Editing | Double-click empty strip: add at the snapped grid line and open an inline editor. Double-click a label or F2: rename. Drag a marker's left edge: move (snapped, Alt = unsnapped, as elsewhere). Right-click: Rename / Delete / Select region. Delete key with a marker focused deletes. A command `markers.addAtCursor` (default `Shift+M`) adds at the edit cursor. Every edit is one undo step. |
+| M6 | Navigation | Single click on a band places the edit cursor at the region start. "Select region" (menu, or Ctrl+double-click) sets the time selection to the region. Commands `markers.previous` / `markers.next` move the edit cursor (defaults `Ctrl+Left` / `Ctrl+Right` if free, else unbound). |
+| M7 | Where am I | The band holding the playhead (while playing) or the edit cursor (while stopped) is highlighted. |
+| M8 | Whole-song edits | Markers ripple with whole-song insert-space, delete-time and cut/paste exactly as loop markers and tempo events do. Track-scoped edits never move them. |
+| M9 | Chord detection | A marker is a **chord marker** when its whole label parses as a chord symbol (§3). No flag is stored: the label is the data, so chord markers survive other DAWs and hand edits. Chord bands get a distinct tint and a small note glyph. Known cost: a section named `A` or `B` reads as a chord; name it `A section` or `Part A` to avoid that. |
+| M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at that track's VOL and PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
+| M11 | Voicing | Root in MIDI 48–59, remaining chord tones stacked upward in close position, slash-bass note one octave below the root octave. No voice-leading between chords. |
+| M12 | Chord-tone guide | While a chord region is current (M7), the roll's key column marks that chord's pitch classes (a dot per key, root emphasized). View → Chord Guide toggles it (default on). The grid rows are not tinted in the first cut. |
+| M13 | Name from selection | "Add marker from selection" (roll context menu + command `markers.addFromSelection`): places a marker at the selection's start with the label prefilled from the selected notes' pitch classes (lowest note decides root/slash bass). Falls back to an empty label when nothing matches. |
+| M14 | Scripting | `porydaw.song.markers` → `[{tick, text, chord}]` where `chord` is `null` or `{root, bass, quality, pitchClasses, keys}`; `porydaw.edit.addMarker(tick, text)`, `removeMarker(tick)`; `porydaw.music.parseChord(text)`. Lets a plugin (an arpeggiator, a chord stamper) follow the progression. |
+| M15 | Key | The song key is a standard **MIDI Key Signature meta (0x59**, `sf` = sharps/flats −7..7, `mi` = 0 major / 1 minor) in the conductor chunk. Several may exist (modulations); the key in force at a tick is the latest one at or before it. No key event = no key (numerals off). Keys ripple with whole-song edits like markers (M8). |
+| M16 | Key chip | A key change paints in the strip as a small chip ("Key: A minor") at its tick, sharing the row with marker bands (drawn at the band's top-left edge, never hiding the marker label start: the label shifts right of the chip). Right-click strip → "Set key here…" (tonic + major/minor picker, placed at the snapped tick; tick 0 when the song has no key yet is offered as "Set song key…"), right-click a chip → Change / Remove. Song Settings also shows the tick-0 key. One undo step each. |
+| M17 | Numeral display | A chord marker inside a keyed span shows its derived Roman numeral after the label: `Am · i`. Derived from chord root vs tonic and the chord quality (upper case major/aug/dominant, lower case minor/dim, `°` for dim, `+` for aug, extensions carried over: `V7`, `ii7`, `vii°`). Never stored. Out-of-key roots get a plain accidental (`bVII`, `#iv°`). No functional analysis (no `V/V`). |
+| M18 | Minor convention | In a minor key numerals are relative to the **natural minor scale**: in A minor, C is `III`, G is `VII`, E major is `V`. Typed input accepts both that and the major-referenced spelling (`bIII`, `bVII`). |
+| M19 | Numeral input | A label whose whole text parses as a Roman numeral chord (§3) is a chord marker **when a key is in force at its tick**; it resolves to a literal chord for audition and the guide and displays as `IV · F`. With no key it is a plain label. Changing the key re-resolves it. Enharmonic spelling of resolved and detected chords follows the key (flat keys spell `Bb`, sharp keys `A#`; no key = sharps except `Bb`/`Eb`/`Ab`). M12's guide additionally marks the key's scale tones (fainter than chord tones) whenever a key is in force. |
+
+## 3. Chord symbols
+
+Grammar, matched against the whole trimmed label, case-sensitive root:
+
+```
+chord   = root quality? ext* ("/" root)?   |  "N.C."
+root    = [A-G] ("#" | "b")?
+quality = "m" | "min" | "maj" | "M" | "dim" | "aug" | "+" | "sus2" | "sus4" | "sus"
+ext     = "5" | "6" | "7" | "9" | "11" | "13" | "maj7" | "M7"
+        | "add9" | "add11" | "b5" | "#5" | "b9" | "#9" | "#11" | "b13"
+        | "m7b5" (as a whole quality) | "dim7"
+```
+
+Roman numerals (M19) use the same quality/ext/slash tail:
+
+```
+numeral = ("b" | "#")? ("I".."VII" | "i".."vii") ("°" | "o" | "+")? ext* ("/" numeral-root)?
+```
+
+Case sets major/minor unless an explicit quality follows. The degree sign
+is Latin-1 (0xB0), so it is storable; `o` is accepted as a typed stand-in.
+
+Parentheses around alterations are accepted and ignored (`C7(b9)`). `N.C.`
+parses as a chord marker with no pitches (silent, clears the guide).
+Anything else is a plain label. The parser lives in `src/core` with no Qt
+UI dependencies and gets its own harness table (symbol → pitch classes),
+including rejects such as `Bridge`, `Ab section`, `Chorus`, `Am7 (x2)`.
+
+## 4. Steps
+
+Per-step workflow (user's standing process): Opus 5.5 subagent implements →
+Opus 5.5 subagent reviews → Opus 5.5 subagent fixes worthwhile findings →
+commit (no Claude attribution). The user asked for all steps to be driven
+to completion without a per-step stop; Windows checks follow at the end.
+Each step: all builds clean, clang-format, harness checks with mutation
+testing, normal + ASAN sweeps, SPEC/manual/CHANGELOG updated.
+
+1. **Document model + strip.** `SongDocument` marker list (read from
+   conductor 0x06 metas), add/rename/move/delete edit ops with undo, M3
+   validation, M8 ripple behavior verified and covered. Strip widget with
+   painting, elision, View toggle, inline editor, drag, context menu (M4,
+   M5). Checks: round-trip bytes unchanged for untouched markers, mid2agb
+   vocabulary refused, one-per-tick, ripple insert/delete, undo/redo,
+   offscreen strip driving.
+2. **Navigation.** Click-to-cursor, Select region, previous/next commands,
+   current-band highlight during playback and while stopped (M6, M7),
+   keymap entries and Settings → Keyboard Shortcuts rows.
+3. **Key signature.** `SongDocument` key list from conductor 0x59 metas,
+   set/change/remove ops with undo, ripple (M15); key chip, picker, Song
+   Settings row (M16). Checks: round-trip, key-in-force lookup across
+   modulations, ripple, undo, chip driving.
+4. **Chord + numeral parsing, display, audition.** Parser (§3) for literal
+   and Roman chords, numeral derivation and key-aware spelling (M17–M19),
+   chord band styling (M9), click audition with voicing and the mono-voice
+   arpeggio (M10, M11), the Audio setting. Checks: parser tables (accepts,
+   rejects, numerals in major and minor keys), voicing table, audition
+   events emitted on the live engine for a poly and a CGB voice.
+5. **Chord and scale guide.** Key-column marks for the current chord
+   region and the key's scale tones, View toggle (M12, M19).
+6. **Name from selection + scripting.** M13 detection (reusing the §3
+   tables in reverse, key-aware spelling), M14 API (markers, keys, chord
+   parsing) with scriptcheck coverage and plugin docs.
+
+Not planned here: a second strip for sections vs chords, stamping chord
+notes into a track, transposing chord labels with a whole-song transpose,
+grid-row tinting for chord tones. Each can follow without changing storage.
