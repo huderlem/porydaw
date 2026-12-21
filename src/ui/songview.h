@@ -145,15 +145,25 @@ struct MarkerBand {
     QRectF glyphRect;
 };
 // A key change's chip in the marker strip (docs/markers/PLAN.md M16), laid
-// out with the bands (SongView::keyChips): it sits at the key's tick, a
-// band label starting under it shifts right of it, and a later chip
-// clips it.
+// out with the bands (SongView::keyChips): a compact pill at the key's
+// tick showing the key's short name, a band label starting under it
+// shifts right of it, and a later chip or marker edge clips it.
 struct KeyChip {
     uint64_t tick = 0;
     SongKey key;
-    QString text;  // "Key: A minor"
-    QString label; // the text as drawn, elided; empty = a bare chip
+    QString text;  // "Key: A minor", the tooltip's name for it
+    QString label; // the short name as drawn ("Am"), elided; empty = a bare chip
     QRectF rect;   // the chip; empty when off-screen or covered
+};
+// The marker strip's gutter readout (docs/markers/PLAN.md M16): the key in
+// force at SongView::markerPositionTick(), as SongView::markerKeyReadout
+// hands it out. text is "Key: A minor", or a shorter form where that does
+// not fit ("A minor", "Am"); empty (and rect empty) with no key in force.
+// A click on rect opens the key picker on the key signature at tick.
+struct KeyReadout {
+    QString text;
+    QRectF rect;
+    uint64_t tick = 0; // the key signature in force
 };
 // The chord and scale guide on the keyboard column (docs/markers/PLAN.md
 // M12, M19), as SongView::chordGuide hands it to the column: pitch-class
@@ -530,6 +540,8 @@ class SongView : public QWidget
     std::optional<SongKey> keyAt(uint64_t tick) const;
     std::optional<SongKey> currentKey() const { return m_currentKey; }
     std::vector<songview::KeyChip> keyChips() const;
+    // The strip's gutter readout of currentKey() (see KeyReadout).
+    songview::KeyReadout markerKeyReadout() const;
     // The strip's "Set key here…" / "Change key…": the key picker for the
     // key at tick (a new one there: preset to the key in force, else C
     // major), its choice written with SongDocument::setKey. False when the
@@ -574,7 +586,10 @@ class SongView : public QWidget
     // runs it again.
     void setChordAuditionClockForTest(qint64 ms) { m_chordAudClockForTest = ms; }
     // Plays the chord marker at tick (M10, M11) on the selected track's
-    // voice at its VOL and PAN there, for about a beat (0.4-1.2 s) through
+    // voice at a fixed VOL 127 (a track's level before any VOL event, the
+    // song's master volume still applied: never the track's VOL automation,
+    // so a chord in a fade is heard) and the track's PAN there, for about
+    // a beat (0.4-1.2 s) through
     // auditionNoteTimed, cutting a chord audition still sounding (only its
     // notes not yet run out get an early release). A voice
     // that sounds one note at a time (a CGB channel) gets a fast upward

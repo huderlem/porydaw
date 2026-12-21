@@ -34,13 +34,13 @@ M1–M19 CONFIRMED by the user 2026-12-18 ("drive to completion").
 | M7 | Where am I | The band holding the playhead (while playing) or the edit cursor (while stopped) is highlighted. |
 | M8 | Whole-song edits | Markers ripple with whole-song insert-space, delete-time and cut/paste exactly as loop markers and tempo events do. Track-scoped edits never move them. |
 | M9 | Chord detection | A marker is a **chord marker** when its whole label parses as a chord symbol (§3). No flag is stored: the label is the data, so chord markers survive other DAWs and hand edits. Chord bands get a distinct tint and a small note glyph. Known cost: a section named `A` or `B` reads as a chord; name it `A section` or `Part A` to avoid that. |
-| M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at that track's VOL and PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
+| M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at a fixed VOL 127 (the level of a track with no VOL event; the song's master volume still applies, never the track's VOL automation) and the track's PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
 | M11 | Voicing | Root in MIDI 48–59, remaining chord tones stacked upward in close position (each pitch class once), slash-bass note one octave below the root octave. No voice-leading between chords. At most the engine's PCM channel count on a DirectSound voice (1–6; a CGB arpeggio up to 6): over that, tones go in order — one the slash bass doubles, the perfect 5th, natural 11th, natural 9th, the root under a slash bass, natural 13th, altered tensions, 6th/7th, altered 5th, 3rd/sus, root — the bass last of all. |
 | M12 | Chord-tone guide | While a chord region is current (M7), the roll's key column marks that chord's pitch classes (a dot per key, root emphasized). View → Chord Guide toggles it (default on). The grid rows are not tinted in the first cut. |
 | M13 | Name from selection | "Add marker from selection" (roll context menu + command `markers.addFromSelection`): places a marker at the selection's start with the label prefilled from the selected notes' pitch classes (lowest note decides root/slash bass). Falls back to an empty label when nothing matches. |
 | M14 | Scripting | `porydaw.song.markers` → `[{tick, text, chord}]` where `chord` is `null` or `{root, bass, quality, pitchClasses, keys}`; `porydaw.edit.addMarker(tick, text)`, `removeMarker(tick)`; `porydaw.music.parseChord(text)`. Lets a plugin (an arpeggiator, a chord stamper) follow the progression. |
 | M15 | Key | The song key is a standard **MIDI Key Signature meta (0x59**, `sf` = sharps/flats −7..7, `mi` = 0 major / 1 minor) in the conductor chunk. Several may exist (modulations); the key in force at a tick is the latest one at or before it. No key event = no key (numerals off). Keys ripple with whole-song edits like markers (M8). |
-| M16 | Key chip | A key change paints in the strip as a small chip ("Key: A minor") at its tick, sharing the row with marker bands (drawn at the band's top-left edge, never hiding the marker label start: the label shifts right of the chip). Right-click strip → "Set key here…" (tonic + major/minor picker, placed at the snapped tick; tick 0 when the song has no key yet is offered as "Set song key…"), right-click a chip → Change / Remove. Song Settings also shows the tick-0 key. One undo step each. |
+| M16 | Key chip | A key change paints in the strip as a compact pill with the key's short name ("Am", "F#", "Bbm"; the tooltip has "Key: A minor") at its tick, sharing the row with marker bands (drawn at the band's top-left edge, never hiding the marker label start: the label shifts right of the pill). A key never keeps a marker off its tick: markers win everywhere but on the pill itself. The strip's left gutter reads the key in force at the current position ("Key: A minor"); clicking it changes that key. Right-click strip → "Set key here…" (tonic + major/minor picker, placed at the snapped tick; tick 0 when the song has no key yet is offered as "Set song key…"), right-click a pill → Change / Remove, then the marker at its tick (Rename / Delete / Select region) or "Add marker here…". Song Settings also shows the tick-0 key. One undo step each. |
 | M17 | Numeral display | A chord marker inside a keyed span shows its derived Roman numeral after the label: `Am · i`. Derived from chord root vs tonic and the chord quality (upper case major/aug/dominant, lower case minor/dim, `°` for dim, `+` for aug, extensions carried over: `V7`, `ii7`, `vii°`). Never stored. Out-of-key roots get a plain accidental (`bVII`, `#iv°`). No functional analysis (no `V/V`). |
 | M18 | Minor convention | In a minor key numerals are relative to the **natural minor scale**: in A minor, C is `III`, G is `VII`, E major is `V`. Typed input accepts both that and the major-referenced spelling (`bIII`, `bVII`). |
 | M19 | Numeral input | A label whose whole text parses as a Roman numeral chord (§3) is a chord marker **when a key is in force at its tick**; it resolves to a literal chord for audition and the guide and displays as `IV · F`. With no key it is a plain label. Changing the key re-resolves it. Enharmonic spelling of resolved and detected chords follows the key (flat keys spell `Bb`, sharp keys `A#`; no key = sharps except `Bb`/`Eb`/`Ab`). M12's guide additionally marks the key's scale tones (fainter than chord tones) whenever a key is in force. |
@@ -225,6 +225,42 @@ selection…"; a double-click on a band first acts as its click (cursor, chord
 audition), as documented in the manual. Once chunk 0 has grown to the limit, a
 note track added or shortened later to end before it gets its built track end
 at the conductor's end (that track's built bytes differ; the song length does not).
+
+**As built: usability fixes 2026-12-21** (after the user's Windows test).
+(1) Pressing Shift in the inline marker editor closed it, so no capital
+could be typed: the editor ignores bare modifier presses (and arrows it
+cannot use), which propagated to the strip's `keyPressEvent`, whose "anything
+else is the roll's" tail took the keyboard back to the roll. While the editor
+is open the strip now accepts every key press and release that reaches it.
+QLineEdit keeps every key release, so the momentary pencil key held from the
+roll is ended in the editor's eventFilter (`handleEditKeyRelease`, which only
+touches the lanes' mode). The track rename editor's parents have no such
+routing, so it never had the Shift flaw. `--markercheck` types through the window-system key path
+(`qt_handleKeyEvent`, as QtTest does) with real Shift/Ctrl/Alt/Meta presses,
+and in the window checks that Shift+M and M stay text. (2) The key chip
+("Key: A minor") covered the start of the band at its tick, the song key's
+tick 0 included, so no marker could be made there. The chip is now a pill
+with `SongKey::shortName()`; the gutter readout (`SongView::markerKeyReadout`)
+names the key in force at `markerPositionTick()` in the longest form that
+fits beside the "Markers" title ("Key: A minor", "A minor", "Am"; nothing
+with no key in force, no hint), repaints only the gutter when
+`updateCurrentKey` sees a change, and opens the picker on that key
+signature on a click (release) or its right-click → Change key… when editable. Hit priority beside a pill:
+the pill (from 2 px right of the edge) is the key's — double-click edits the
+key, a press is the band's click, never a drag; the edge's grab reach left of
+the pill still drags the marker at that tick; Ctrl+double-click on the pill
+selects the region under it. A pill hides its tick and the grid lines just
+after it, so with no marker at its tick its right edge stands in for the
+key's tick: a double-click (or the menu's Add marker here…) between that edge
+and the first grid line visible right of it adds at the nearer of the two
+(the key's tick on a tie); at or past that line, the grid as everywhere. Alt
+measures against the clock grid. "Set key here…" keeps the plain snapped
+line (a pill never turns it into Change key). The pill's menu adds the marker entries. Shift+M and
+Add marker from selection needed no change. (3) The chord audition followed
+the track's VOL automation at the marker, so a chord in a fade was silent;
+it now plays at raw VOL 127 (`kM4aMaxVolume`, what mid2agb primes a track
+with before any VOL event), master volume applied by the engine as for
+every audition; the mono (CGB) test resolves at that level too.
 
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,

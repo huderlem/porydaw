@@ -27,6 +27,10 @@ struct SongKey {
     QString tonicName() const;
     // "A minor", "Bb major", "F# major", "Gb major".
     QString name() const;
+    // The chord-symbol short form the strip's key pill shows: the tonic as
+    // name() spells it, "m" after a minor one: "C", "F#", "Bb", "Am",
+    // "F#m", "Bbm".
+    QString shortName() const;
     // The scale's seven pitch classes from the tonic up: major, or natural
     // minor for a minor key.
     std::array<int, 7> scalePitchClasses() const;

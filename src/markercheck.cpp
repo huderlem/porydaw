@@ -24,6 +24,7 @@
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUndoStack>
+#include <QWindow>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -137,7 +138,28 @@
 // menu (Change / Remove / Hide), cancel writing nothing, double-click
 // opening the picker, currentKey / currentKeyChanged (only when the key in
 // force changes), refusal past the song end, and a locked song offering no
-// key edits.
+// key edits. Chips are compact pills with the key's short name ("Am"); a
+// chip's menu adds Add marker here… for its tick.
+//
+// Usability fixes (2026-12-21), in a standalone SongView: through the
+// window-system key path, bare Shift / Ctrl / Alt / Meta presses and
+// releases and unused arrows leave the inline editor open and focused, a
+// capital typed with Shift held, Ctrl+A / C / V / Z stay the editor's,
+// Return commits and Escape cancels; the song key's pill is a narrow "Am"
+// in the chip colour with the full name in its tooltip; with a key at tick
+// 0 a marker is added there by double-click just right of the pill and by
+// the pill's Add marker here…; beside the pill the nearer of its edge and
+// the first visible line wins (default zoom, beat 2, far zoomed in with a
+// quarter-note minimum, Alt on the clock grid), and Set key here… there
+// sets a key at the snapped line; with the marker there the pill's menu offers its Rename / Delete /
+// Select region, the edge left of the pill drags it, a drag from the pill
+// does not, Ctrl+double-click on the pill selects its region; Shift+M's
+// command and Add marker from selection add at a key's tick; the gutter
+// readout reads the key in force following the cursor, playback (repainting
+// only the gutter), key edits and undo, its click opens the picker on that
+// key (none off it, none on a locked song), and a keyless song shows
+// nothing; its right-click offers Change key… (not when locked); the held
+// pencil key's release ends its hold inside the editor. In the window, Shift+M and M typed into the editor stay text.
 //
 // Chords (step 4, M9-M11, M17-M19), in a standalone SongView: a literal
 // chord marker is a tinted band with a painted note glyph and no suffix
@@ -147,7 +169,9 @@
 // key edits, their undo and redo re-resolve the bands and currentChord
 // (announced once per change, also for a rename of the current marker);
 // tooltips; a band click places the cursor and plays the voicing for a beat
-// at the track's VOL and PAN, the next click releases it first; nothing for
+// at VOL 127 whatever the track's VOL automation there (a VOL 0 point at
+// the marker included) and the track's PAN, the next click releases it
+// first; nothing for
 // N.C., plain labels, unresolved numerals, the preference off or a latched
 // take; it plays during playback and on a locked song; zooming out drops the
 // suffix, then elides, then drops the label. In the window, on the live
@@ -205,6 +229,12 @@
 // none. Song Settings' Key row
 // shows and sets the tick-0 key (one undo step with the flags; None removes
 // it; nothing changed pushes nothing; disabled on a locked song).
+
+// QtGui's entry for a window-system key event (declared by QtTest's
+// qtestkeyboard.h, which this binary does not link): see realKey.
+Q_GUI_EXPORT void qt_handleKeyEvent(QWindow *window, QEvent::Type t, int k,
+                                    Qt::KeyboardModifiers mods, const QString &text = QString(),
+                                    bool autorep = false, ushort count = 1);
 
 using songview::kGutterW;
 using songview::MarkerBand;
@@ -725,6 +755,14 @@ void checkKeyType()
         const std::optional<SongKey> back = SongKey::fromMetaPayload(key.metaPayload());
         check(back && *back == key, "a key did not round-trip through its meta payload");
     }
+    // The pill's short names spell the tonic as name() does.
+    check(SongKey{0, false}.shortName() == QStringLiteral("C") &&
+              SongKey{6, false}.shortName() == QStringLiteral("F#") &&
+              SongKey{-2, false}.shortName() == QStringLiteral("Bb") &&
+              SongKey{0, true}.shortName() == QStringLiteral("Am") &&
+              SongKey{3, true}.shortName() == QStringLiteral("F#m") &&
+              SongKey{-5, true}.shortName() == QStringLiteral("Bbm"),
+          "a key's short name is wrong");
     for (int minor = 0; minor <= 1; minor++) {
         const std::vector<SongKey> all = SongKey::all(minor != 0);
         bool ordered = all.size() == 15;
@@ -2521,8 +2559,9 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
         const songview::KeyChip *chip = chipAt(chips, 0);
         const MarkerBand *intro = bandAt(bands, 0);
         check(chips.size() == 1 && chip && !chip->rect.isEmpty() &&
-                  chip->label == QStringLiteral("Key: A minor") && chip->text == chip->label,
-              "chips: the song key's chip is not laid out with its full text");
+                  chip->label == QStringLiteral("Am") &&
+                  chip->text == QStringLiteral("Key: A minor"),
+              "chips: the song key's chip is not a pill with its short name");
         if (chip && intro) {
             check(intro->label == QStringLiteral("Intro") &&
                       intro->labelRect.left() >= chip->rect.right() &&
@@ -2587,9 +2626,8 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
                   bridge->labelRect.right() <= chip->rect.left() &&
                   !bridge->labelRect.intersects(chip->rect),
               "chips: a band label runs under a chip inside its band");
-        check(chip && chip->rect.right() <= xOf(5 * bar) && chip->label != chip->text &&
-                  chip->label.endsWith(QChar(0x2026)),
-              "chips: a chip runs over the next marker's edge instead of eliding");
+        check(chip && chip->rect.right() <= xOf(5 * bar) && chip->label == QStringLiteral("Eb"),
+              "chips: a chip inside a band does not show its short name short of the next edge");
     }
 
     // A click on a chip is a band click (the cursor to the region start);
@@ -2657,8 +2695,9 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
                   preset == SongKey{-3, false},
               "chips: Change key… did not open the picker on the chip's key");
         check(texts == QStringList{QStringLiteral("Change key…"), QStringLiteral("Remove key"),
+                                   QStringLiteral("Add marker here…"),
                                    QStringLiteral("Hide Markers")},
-              "chips: a chip's menu is not Change / Remove / Hide");
+              "chips: a chip's menu is not Change / Remove / Add marker here / Hide");
         check(toMinor == SongKey{-6, true} && back == SongKey{-3, false},
               "chips: the picker's mode switch lost the tonic or its flat spelling");
         check(doc.keyAt(midBridge) == SongKey{-6, false} && undo->index() == before + 1 &&
@@ -2754,9 +2793,20 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
         const std::vector<songview::KeyChip> chips = view.keyChips();
         const songview::KeyChip *a = chipAt(chips, 6 * bar);
         const songview::KeyChip *b = chipAt(chips, 6 * bar + gap);
-        check(a && b && a->label.isEmpty() && !a->rect.isEmpty() && b->label == b->text &&
-                  a->rect.right() <= b->rect.left(),
+        check(a && b && a->label.isEmpty() && !a->rect.isEmpty() &&
+                  b->label == b->key.shortName() && a->rect.right() <= b->rect.left(),
               "chips: a chip crowded by the next one was not cut back");
+        // A chip a few pixels before a marker edge stops short of it,
+        // elided or bare.
+        const uint64_t edgeGap =
+            std::max<uint64_t>(1, uint64_t(std::lround(12.0 / view.pxPerTick())));
+        doc.setKey(5 * bar - edgeGap, SongKey{5, true});
+        const std::vector<songview::KeyChip> near = view.keyChips();
+        const songview::KeyChip *c = chipAt(near, 5 * bar - edgeGap);
+        check(c && !c->rect.isEmpty() && c->rect.right() <= xOf(5 * bar) &&
+                  c->label != QStringLiteral("G#m") &&
+                  (c->label.isEmpty() || c->label.endsWith(QChar(0x2026))),
+              "chips: a chip runs over the next marker's edge instead of eliding");
         while (undo->index() > before)
             undo->undo();
     }
@@ -2915,6 +2965,609 @@ quint32 chordAuditionSamples(const MidiTimeline &timeline, uint64_t tick)
 // every voice is a poly one): chord bands, derived numerals and names,
 // tint, glyph, elision, tooltip, currentChord, and the click audition's
 // notes and gates.
+// ------------------------------------------------------- usability fixes
+
+// The key path a real keyboard takes (QtTest's qtestkeyboard.h uses the
+// same entry): the shortcut map first, then the window's focus widget, the
+// event propagating to its parents while ignored. QCoreApplication::
+// sendEvent to the editor skips the shortcut map, and QLineEdit text
+// helpers never send the bare modifier presses that once closed the marker
+// editor.
+void realKey(QWidget *w, QEvent::Type type, int k, Qt::KeyboardModifiers mods = Qt::NoModifier,
+             const QString &text = QString())
+{
+    // No native window would mean no shortcut map: the check would not be
+    // the path a keyboard takes.
+    QWindow *window = w->window()->windowHandle();
+    if (check(window != nullptr, "realKey: the widget's window has no native window"))
+        qt_handleKeyEvent(window, type, k, mods, text);
+}
+
+void realClick(QWidget *w, int k, Qt::KeyboardModifiers mods = Qt::NoModifier,
+               const QString &text = QString())
+{
+    realKey(w, QEvent::KeyPress, k, mods, text);
+    realKey(w, QEvent::KeyRelease, k, mods, text);
+}
+
+// Types text one character at a time, a capital with Shift held around it
+// as a keyboard sends it (Shift down, the letter, Shift up).
+void realType(QWidget *w, const QString &text)
+{
+    for (const QChar c : text) {
+        const bool upper = c.isUpper();
+        const int k = c.isLetter() ? Qt::Key_A + (c.toUpper().unicode() - 'A') : c.unicode();
+        if (upper)
+            realKey(w, QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+        realClick(w, k, upper ? Qt::ShiftModifier : Qt::NoModifier, QString(c));
+        if (upper)
+            realKey(w, QEvent::KeyRelease, Qt::Key_Shift, Qt::NoModifier);
+    }
+}
+
+// The 2026-12-21 usability fixes (docs/markers/PLAN.md "As built:
+// usability fixes"), in a standalone SongView on the marker-injected song.
+void checkUsability(const SongInfo &info, uint64_t bar)
+{
+    QString error;
+    SongDocument doc;
+    if (!check(doc.load(info, &error), "usability: the song did not load"))
+        return;
+    auto timeline = doc.buildTimeline(48000.0);
+    SongView view;
+    view.resize(1280, 700);
+    view.setSong(timeline.get(), nullptr);
+    view.setDocument(&doc);
+    QObject::connect(&doc, &SongDocument::documentChanged, &view, [&] {
+        auto rebuilt = doc.buildTimeline(48000.0);
+        view.updateSong(rebuilt.get());
+        timeline = std::move(rebuilt);
+    });
+    view.setGridMinDenom(4);
+    view.setFollowPlayhead(false);
+    view.show();
+    view.activateWindow();
+    QCoreApplication::processEvents();
+    (void)view.grab();
+
+    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    if (!check(strip != nullptr, "usability: the marker strip is missing"))
+        return;
+    QUndoStack *undo = doc.undoStack();
+    const int base = undo->index();
+    const qreal dpr = strip->devicePixelRatioF();
+    const auto xOf = [&](uint64_t tick) { return view.displayX(double(tick), kGutterW, dpr); };
+    const qreal midY = strip->height() / 2.0;
+    const uint64_t beat = bar / 4;
+    const auto editor = [&] {
+        return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+    };
+    const auto editorOpen = [&] { return editor() && !editor()->isHidden(); };
+    const auto chipCopy = [&](uint64_t tick) {
+        const std::vector<songview::KeyChip> chips = view.keyChips();
+        const songview::KeyChip *chip = chipAt(chips, tick);
+        return chip ? *chip : songview::KeyChip();
+    };
+
+    // 1. Modifier keys never close the inline editor: a bare Shift, Ctrl,
+    // Alt or Meta press and release, arrows it cannot use, then a capital
+    // typed the way a keyboard sends it; Ctrl+A / C / V / Z stay its own.
+    {
+        const qreal x = xOf(2 * bar) + 0.6 * (xOf(3 * bar) - xOf(2 * bar)) + 3;
+        const uint64_t want = view.snapTick(view.tickAtContentX(x - kGutterW));
+        const int before = undo->index();
+        doubleClick(strip, QPointF(x, midY));
+        QLineEdit *ed = editorOpen() ? editor() : nullptr;
+        if (check(ed && QApplication::focusWidget() == ed && !doc.findMarker(want, nullptr),
+                  "usability: the editor did not open with the keyboard")) {
+            const auto stillOpen = [&] {
+                return editorOpen() && QApplication::focusWidget() == ed;
+            };
+            bool ok = true;
+            for (const auto &[k, m] :
+                 {std::pair<int, Qt::KeyboardModifiers>{Qt::Key_Shift, Qt::ShiftModifier},
+                  {Qt::Key_Control, Qt::ControlModifier},
+                  {Qt::Key_Alt, Qt::AltModifier},
+                  {Qt::Key_Meta, Qt::MetaModifier}}) {
+                realKey(ed, QEvent::KeyPress, k, m);
+                ok = ok && stillOpen();
+                realKey(ed, QEvent::KeyRelease, k, Qt::NoModifier);
+                ok = ok && stillOpen();
+            }
+            check(ok, "usability: a bare modifier key closed the marker editor");
+            for (const int k : {Qt::Key_Up, Qt::Key_Down, Qt::Key_PageUp})
+                realClick(ed, k);
+            check(stillOpen(), "usability: an arrow key closed the marker editor");
+            realType(ed, QStringLiteral("Am7"));
+            check(stillOpen() && ed->text() == QStringLiteral("Am7") && undo->index() == before,
+                  "usability: Shift, A, Shift up, m, 7 did not type Am7 in the open editor");
+            realKey(ed, QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+            realClick(ed, Qt::Key_A, Qt::ControlModifier);
+            const bool all = ed->selectedText() == QStringLiteral("Am7");
+            realClick(ed, Qt::Key_C, Qt::ControlModifier);
+            realKey(ed, QEvent::KeyRelease, Qt::Key_Control, Qt::NoModifier);
+            realClick(ed, Qt::Key_End);
+            realKey(ed, QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+            realClick(ed, Qt::Key_V, Qt::ControlModifier);
+            const bool pasted = ed->text() == QStringLiteral("Am7Am7");
+            realClick(ed, Qt::Key_Z, Qt::ControlModifier);
+            realKey(ed, QEvent::KeyRelease, Qt::Key_Control, Qt::NoModifier);
+            check(stillOpen() && all && pasted && ed->text() == QStringLiteral("Am7") &&
+                      undo->index() == before,
+                  "usability: Ctrl+A / C / V / Z in the editor did not stay the editor's");
+            realClick(ed, Qt::Key_Return);
+            check(!editorOpen() && markerText(doc, want) == QStringLiteral("Am7") &&
+                      undo->index() == before + 1,
+                  "usability: Return did not commit the typed Am7 as one step");
+            undo->undo();
+        }
+        // Escape still cancels, after a Shift.
+        doubleClick(strip, QPointF(x, midY));
+        if (editorOpen()) {
+            realType(editor(), QStringLiteral("X"));
+            realClick(editor(), Qt::Key_Escape);
+        }
+        check(!editorOpen() && !doc.findMarker(want, nullptr) && undo->index() == before,
+              "usability: Escape after a capital did not cancel the editor");
+    }
+
+    // 2a. The compact pill: the key's short name, narrow, the full name in
+    // its tooltip.
+    check(doc.setKey(0, SongKey{0, true}) && doc.setKey(3 * bar, SongKey{-3, false}),
+          "usability: the keys were not set");
+    const int withKeys = undo->index();
+    {
+        const QFontMetricsF fm(typography::caption(strip->font()));
+        const songview::KeyChip am = chipCopy(0);
+        const songview::KeyChip eb = chipCopy(3 * bar);
+        check(am.label == QStringLiteral("Am") && am.text == QStringLiteral("Key: A minor") &&
+                  eb.label == QStringLiteral("Eb") && !am.rect.isEmpty() &&
+                  am.rect.width() < fm.horizontalAdvance(QStringLiteral("Key: A")) &&
+                  am.rect.left() > xOf(0),
+              "usability: the song key's pill is not a narrow \"Am\" right of its edge");
+        check(view.markerToolTip(am.rect.center()).contains(QStringLiteral("Key: A minor")),
+              "usability: the pill's tooltip does not name the full key");
+        const QImage image = strip->grab().toImage();
+        const QPoint probe(int((am.rect.left() + 2) * dpr), int(am.rect.center().y() * dpr));
+        check(QColor(image.pixel(probe)) == themes::color(themes::Role::song_view_key_chip),
+              "usability: the pill does not paint in the key chip colour");
+    }
+
+    // 2c. A marker at the song key's tick: double-click just right of the
+    // pill adds one there; its label lays out after the pill.
+    check(doc.deleteMarker(0) && !doc.findMarker(0, nullptr),
+          "usability: the tick-0 marker was not removed");
+    const int noIntro = undo->index();
+    {
+        // The pill covers the grid lines just after tick 0: a spot within
+        // a snap cell right of it means the key's tick.
+        const songview::KeyChip am = chipCopy(0);
+        const qreal x = am.rect.right() + 3;
+        const qreal cell = double(view.snapTicksAt(0)) * view.pxPerTick();
+        check(view.snapTick(view.tickAtContentX(x - kGutterW)) > 0 && cell > 3,
+              "usability: the probe right of the pill already snaps to tick 0");
+        doubleClick(strip, QPointF(x, midY));
+        check(editorOpen() && editor()->text().isEmpty(),
+              "usability: double-clicking right of the pill did not open a new marker's editor");
+        if (editorOpen()) {
+            realType(editor(), QStringLiteral("Intro"));
+            realClick(editor(), Qt::Key_Return);
+        }
+        DocKeySig sig;
+        check(markerText(doc, 0) == QStringLiteral("Intro") && doc.findKeySig(0, &sig) &&
+                  sig.key == SongKey{0, true} && undo->index() == noIntro + 1,
+              "usability: a marker was not added at the song key's tick");
+        const std::vector<MarkerBand> bands = view.markerBands();
+        const MarkerBand *intro = bandAt(bands, 0);
+        check(intro && intro->label == QStringLiteral("Intro") &&
+                  intro->labelRect.left() >= chipCopy(0).rect.right(),
+              "usability: a marker's label at a key's tick does not follow the pill");
+        undo->undo();
+        // Past that cell, the grid as everywhere.
+        const qreal far = am.rect.right() + cell + 2 * view.snapTicksAt(0) * view.pxPerTick();
+        const uint64_t want = view.snapTick(view.tickAtContentX(far - kGutterW));
+        doubleClick(strip, QPointF(far, midY));
+        if (editorOpen()) {
+            realType(editor(), QStringLiteral("Far"));
+            realClick(editor(), Qt::Key_Return);
+        }
+        check(want > 0 && markerText(doc, want) == QStringLiteral("Far") &&
+                  !doc.findMarker(0, nullptr),
+              "usability: a double-click past the pill's cell did not snap to the grid");
+        undo->undo();
+    }
+
+    // 2c'. Placement beside the pill: its right edge stands in for the
+    // key's tick up to the first grid line visible right of it, the nearer
+    // winning; a visible line is always reachable. Alt uses the clock grid.
+    {
+        // A double-click at x (Alt for the fine grid) naming the new
+        // marker; the tick it landed on, or -1. Undone again.
+        const auto addAt = [&](qreal x, bool alt) -> int64_t {
+            const Qt::KeyboardModifiers mods = alt ? Qt::AltModifier : Qt::NoModifier;
+            const QPointF pos(x, midY);
+            sendMouse(strip, QEvent::MouseButtonPress, pos, Qt::LeftButton, mods);
+            sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, mods);
+            sendMouse(strip, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, mods);
+            sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, mods);
+            if (!editorOpen())
+                return -1;
+            const auto before = markerList(doc);
+            realType(editor(), QStringLiteral("Probe"));
+            realClick(editor(), Qt::Key_Return);
+            int64_t at = -1;
+            for (const DocMarker &m : doc.markers()) {
+                if (m.text == QStringLiteral("Probe"))
+                    at = int64_t(m.tick);
+            }
+            if (at >= 0)
+                undo->undo();
+            return at;
+        };
+        // The first snap line (or fine line) at or right of the pill.
+        const auto firstLine = [&](bool fine) {
+            const qreal edge = chipCopy(0).rect.right();
+            const uint64_t g = fine ? view.fineGridTicks() : view.snapTicksAt(0);
+            uint64_t t = g;
+            while (xOf(t) < edge)
+                t += g;
+            return t;
+        };
+        // Default zoom, no minimum note value: the visible line right of
+        // the pill (a beat line here) is reachable a hair past it; a spot
+        // nearer the pill is the key's tick.
+        view.setGridMinDenom(0);
+        {
+            const qreal edge = chipCopy(0).rect.right();
+            const uint64_t line = firstLine(false);
+            check(xOf(line) - edge > 4, "usability: no room between the pill and the next line");
+            check(addAt(xOf(line) + 0.8, false) == int64_t(line),
+                  "usability: a double-click on the visible line right of the pill missed it");
+            check(addAt(edge + 1, false) == 0,
+                  "usability: a double-click hard right of the pill did not take the key's tick");
+            check(addAt(xOf(beat) + 0.8, false) == int64_t(beat),
+                  "usability: a double-click on beat 2 right of the pill missed it");
+            // Alt: the clock grid's lines right of the pill are reachable.
+            const uint64_t fine = firstLine(true) + view.fineGridTicks();
+            check(fine < line && xOf(fine) > edge && addAt(xOf(fine), true) == int64_t(fine),
+                  "usability: Alt+double-click beside the pill missed the clock grid line");
+        }
+        // Zoomed far in with a quarter-note minimum: one snap cell is wide;
+        // the nearer of the pill's edge and the line wins.
+        view.setGridMinDenom(4);
+        view.zoomAroundContentX(1000.0, 0.0);
+        view.goToStart();
+        {
+            const qreal edge = chipCopy(0).rect.right();
+            const uint64_t line = firstLine(false);
+            const qreal gap = xOf(line) - edge;
+            check(gap > 40 && xOf(line) < strip->width(),
+                  "usability: zoomed in, the snap cell right of the pill is not wide");
+            check(addAt(edge + 0.4 * gap, false) == 0 &&
+                      addAt(edge + 0.6 * gap, false) == int64_t(line) &&
+                      addAt(xOf(line) + 1, false) == int64_t(line),
+                  "usability: zoomed in, the nearer of the pill and the line did not win");
+        }
+        view.zoomAroundContentX(1.0 / 1000.0, 0.0);
+        view.goToStart();
+        check(undo->index() == noIntro, "usability: the placement probes left an edit behind");
+    }
+
+    // Set key here… right of the pill sets a key at the snapped line; it
+    // never changes the pill's key.
+    {
+        const qreal x = chipCopy(0).rect.right() + 1;
+        const uint64_t want = view.snapTick(view.tickAtContentX(x - kGutterW));
+        bool found = false, seen = false;
+        QString title;
+        {
+            DialogAnswerer answer(
+                [&](QDialog *d) {
+                    title = d->windowTitle();
+                    return pickKey(d, QStringLiteral("D"), false);
+                },
+                &seen);
+            pickNextMenuAction(QStringLiteral("Set key here"), &found);
+            contextMenu(strip, QPointF(x, midY));
+        }
+        check(want > 0 && found && seen && title == QStringLiteral("Set Key") &&
+                  doc.keyAt(want) == SongKey{2, false} && doc.findKeySig(want, nullptr) &&
+                  doc.keyAt(0) == SongKey{0, true} && undo->index() == noIntro + 1,
+              "usability: Set key here… right of the pill did not set a key at the snapped line");
+        while (undo->index() > noIntro)
+            undo->undo();
+    }
+
+    // The momentary pencil key held from the roll ends when released into
+    // the open editor, which stays open.
+    {
+        view.activateWindow(); // the picker just had it
+        QCoreApplication::processEvents();
+        view.focusContent();
+        QWidget *content = QApplication::focusWidget();
+        const bool prior = view.automationPencilMode();
+        if (check(content != nullptr, "usability: the roll has no keyboard")) {
+            realKey(content, QEvent::KeyPress, Qt::Key_B, Qt::NoModifier, QStringLiteral("b"));
+            const bool held = view.automationPencilMode() != prior;
+            doubleClick(strip, QPointF(xOf(2 * bar) + 0.6 * (xOf(3 * bar) - xOf(2 * bar)), midY));
+            const bool opened = editorOpen();
+            waitMs(600);
+            if (opened)
+                realKey(editor(), QEvent::KeyRelease, Qt::Key_B, Qt::NoModifier,
+                        QStringLiteral("b"));
+            check(held && opened && view.automationPencilMode() == prior && editorOpen() &&
+                      QApplication::focusWidget() == editor() && editor()->text().isEmpty(),
+                  "usability: releasing the held pencil key in the editor did not end the hold");
+            if (editorOpen())
+                realClick(editor(), Qt::Key_Escape);
+        }
+        check(undo->index() == noIntro, "usability: the pencil probe wrote something");
+    }
+
+    // 2d. The pill's menu: its key, then Add marker here… for its tick.
+    {
+        bool found = false;
+        QStringList texts;
+        pickNextMenuAction(QStringLiteral("Add marker here"), &found, &texts);
+        contextMenu(strip, chipCopy(0).rect.center());
+        check(found &&
+                  texts == QStringList{QStringLiteral("Change key…"), QStringLiteral("Remove key"),
+                                       QStringLiteral("Add marker here…"),
+                                       QStringLiteral("Hide Markers")},
+              "usability: the pill's menu is not Change / Remove / Add marker here / Hide");
+        check(editorOpen() && editor()->text().isEmpty(),
+              "usability: the pill's Add marker here… did not open a new marker's editor");
+        if (editorOpen()) {
+            realType(editor(), QStringLiteral("C"));
+            realClick(editor(), Qt::Key_Return);
+        }
+        check(markerText(doc, 0) == QStringLiteral("C") && doc.findKeySig(0, nullptr) &&
+                  undo->index() == noIntro + 1,
+              "usability: the pill's Add marker here… did not add the marker at its tick");
+    }
+
+    // With the marker there the menu carries its Rename / Delete / Select
+    // region; Select region selects its region.
+    {
+        bool found = false;
+        QStringList texts;
+        pickNextMenuAction(QStringLiteral("Select region"), &found, &texts);
+        contextMenu(strip, chipCopy(0).rect.center());
+        check(found &&
+                  texts == QStringList{QStringLiteral("Change key…"), QStringLiteral("Remove key"),
+                                       QStringLiteral("Rename \u201CC\u201D…"),
+                                       QStringLiteral("Delete \u201CC\u201D"),
+                                       QStringLiteral("Select region"),
+                                       QStringLiteral("Hide Markers")},
+              "usability: the pill's menu does not offer the marker at its tick");
+        check(view.timeSelection().startTick == 0 && view.timeSelection().endTick == 2 * bar,
+              "usability: the pill menu's Select region did not select the marker's region");
+        view.clearTimeSelection();
+    }
+
+    // Hit priority beside the pill: the edge's reach left of the pill
+    // drags the marker; a Ctrl+double-click on the pill selects the
+    // region; a press on the pill never drags.
+    {
+        const songview::KeyChip am = chipCopy(0);
+        const qreal edgeX = xOf(0);
+        if (check(edgeX - 2 >= kGutterW, "usability: no room left of the tick-0 edge")) {
+            const qreal toX = xOf(bar) + 2;
+            const uint64_t want = view.snapTick(view.tickAtContentX(toX - kGutterW));
+            const int before = undo->index();
+            drag(strip, QPointF(edgeX - 1, midY), QPointF(toX, midY));
+            check(want > 0 && markerText(doc, want) == QStringLiteral("C") &&
+                      !doc.findMarker(0, nullptr) && doc.findKeySig(0, nullptr) &&
+                      undo->index() == before + 1,
+                  "usability: the edge beside the pill did not drag the marker");
+            undo->undo();
+        }
+        const int before = undo->index();
+        drag(strip, QPointF(am.rect.center().x(), midY), QPointF(am.rect.center().x() + 60, midY));
+        check(undo->index() == before && markerText(doc, 0) == QStringLiteral("C"),
+              "usability: a drag from the pill moved the marker");
+        const QPointF pos = am.rect.center();
+        sendMouse(strip, QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::ControlModifier);
+        sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::ControlModifier);
+        sendMouse(strip, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, Qt::ControlModifier);
+        sendMouse(strip, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::ControlModifier);
+        check(view.timeSelection().startTick == 0 && view.timeSelection().endTick == 2 * bar &&
+                  !editorOpen(),
+              "usability: Ctrl+double-click on the pill did not select the marker's region");
+        view.clearTimeSelection();
+    }
+    while (undo->index() > withKeys)
+        undo->undo();
+
+    // 2e. Shift+M's command and Add marker from selection at a key's tick.
+    {
+        view.commitEditCursor(3 * bar);
+        view.addMarkerAtEditCursor();
+        check(editorOpen() && editor()->text().isEmpty(),
+              "usability: add at cursor on a key's tick did not open the editor");
+        if (editorOpen()) {
+            realType(editor(), QStringLiteral("Pre"));
+            realClick(editor(), Qt::Key_Return);
+        }
+        check(markerText(doc, 3 * bar) == QStringLiteral("Pre") &&
+                  doc.findKeySig(3 * bar, nullptr) && undo->index() == withKeys + 1,
+              "usability: add at cursor did not add a marker at a key's tick");
+        undo->undo();
+        int track = -1;
+        for (int t = 0; t < 16 && track < 0; t++) {
+            if (timeline->tracks[t].used)
+                track = t;
+        }
+        if (check(track >= 0, "usability: no used track")) {
+            std::vector<SongView::NoteKey> sel;
+            for (const int k : {57, 60, 64}) {
+                DocNote existing;
+                if (!doc.findNote(track, 3 * bar, uint8_t(k), &existing))
+                    doc.addNote(track, 3 * bar, uint8_t(k), uint32_t(beat), 100);
+                sel.push_back({uint32_t(3 * bar), uint8_t(k)});
+            }
+            const int notes = undo->index();
+            view.selectTrack(track);
+            view.setSelection(sel);
+            check(view.addMarkerFromSelection() && editorOpen() &&
+                      editor()->text() == QStringLiteral("Am"),
+                  "usability: from selection on a key's tick did not open with Am");
+            if (editorOpen())
+                realClick(editor(), Qt::Key_Return);
+            check(markerText(doc, 3 * bar) == QStringLiteral("Am") &&
+                      doc.findKeySig(3 * bar, nullptr) && undo->index() == notes + 1,
+                  "usability: from selection did not add a marker at a key's tick");
+            view.setSelection({});
+        }
+        while (undo->index() > withKeys)
+            undo->undo();
+    }
+
+    // 2b. The gutter readout: the key in force at the strip's position,
+    // following the edit cursor, playback and key edits; only the gutter
+    // repaints for it.
+    {
+        const auto text = [&] { return view.markerKeyReadout().text; };
+        view.commitEditCursor(bar);
+        const songview::KeyReadout readout = view.markerKeyReadout();
+        // Left in the gutter, clear of the row's "Markers" title.
+        check(readout.text == QStringLiteral("Key: A minor") && readout.tick == 0 &&
+                  readout.rect.left() >= 0 && readout.rect.right() < kGutterW - 40,
+              "usability: the gutter does not read Key: A minor at the start");
+        {
+            const QImage image = strip->grab().toImage();
+            const QColor chrome = themes::color(themes::Role::song_view_timeline_chrome_background);
+            bool inked = false;
+            for (int x = int(readout.rect.left() * dpr); x < int(readout.rect.right() * dpr); x++)
+                inked = inked || QColor(image.pixel(x, int(midY * dpr))) != chrome;
+            check(inked, "usability: the gutter readout paints nothing");
+        }
+        view.commitEditCursor(3 * bar + 5);
+        check(text() == QStringLiteral("Key: Eb major") && view.markerKeyReadout().tick == 3 * bar,
+              "usability: the gutter did not follow the edit cursor across a key change");
+        check(view.markerToolTip(view.markerKeyReadout().rect.center())
+                  .contains(QStringLiteral("click to change")),
+              "usability: the gutter readout's tooltip does not offer the change");
+        // Playback inside one region: crossing the key repaints the gutter
+        // and nothing else.
+        view.commitEditCursor(2 * bar + beat);
+        view.setPlayheadSample(timeline->sampleForTick(2 * bar + beat), true);
+        strip->repaint();
+        const songview::TimelineSurfaceDiagnostics d0 = strip->diagnostics();
+        view.setPlayheadSample(timeline->sampleForTick(3 * bar + beat), true);
+        check(text() == QStringLiteral("Key: Eb major"),
+              "usability: the gutter did not follow playback across a key change");
+        strip->repaint();
+        const songview::TimelineSurfaceDiagnostics d1 = strip->diagnostics();
+        const quint64 gutterPx = quint64(std::ceil((kGutterW + 8) * dpr)) *
+                                 quint64(std::ceil((strip->height() + 8) * dpr));
+        check(d1.contentPaintCount == d0.contentPaintCount + 1 &&
+                  d1.contentPaintPixelCount > d0.contentPaintPixelCount &&
+                  d1.contentPaintPixelCount - d0.contentPaintPixelCount <= gutterPx,
+              "usability: a key change during playback repainted more than the gutter");
+        view.setPlayheadSample(0, false);
+        // Key edits and undo.
+        view.commitEditCursor(bar);
+        doc.setKey(0, SongKey{1, true});
+        check(text() == QStringLiteral("Key: E minor"),
+              "usability: the gutter did not follow a key edit");
+        undo->undo();
+        check(text() == QStringLiteral("Key: A minor"),
+              "usability: the gutter did not follow undo");
+    }
+
+    // A click on the readout opens the picker on the key in force there;
+    // elsewhere in the gutter nothing opens.
+    {
+        view.commitEditCursor(3 * bar + 5);
+        bool seen = false;
+        QString title;
+        SongKey preset{99, false};
+        const int before = undo->index();
+        {
+            DialogAnswerer answer(
+                [&](QDialog *d) {
+                    title = d->windowTitle();
+                    if (auto *picker = qobject_cast<KeyPickerDialog *>(d))
+                        preset = picker->key();
+                    return pickKey(d, QStringLiteral("D"), false);
+                },
+                &seen);
+            click(strip, view.markerKeyReadout().rect.center());
+        }
+        check(seen && title == QStringLiteral("Change Key") && preset == SongKey{-3, false},
+              "usability: a click on the gutter readout did not open the picker on its key");
+        check(doc.keyAt(3 * bar) == SongKey{2, false} && doc.findKeySig(3 * bar, nullptr) &&
+                  undo->index() == before + 1 &&
+                  view.markerKeyReadout().text == QStringLiteral("Key: D major"),
+              "usability: the gutter readout's picker did not change the key in force");
+        undo->undo();
+        const songview::KeyReadout readout = view.markerKeyReadout();
+        // Its right-click: Change key… for the same key, then Hide.
+        {
+            bool found = false, menuSeen = false;
+            QStringList texts;
+            QString menuTitle;
+            SongKey menuPreset{99, false};
+            {
+                DialogAnswerer answer(
+                    [&](QDialog *d) {
+                        menuTitle = d->windowTitle();
+                        if (auto *picker = qobject_cast<KeyPickerDialog *>(d))
+                            menuPreset = picker->key();
+                        return false;
+                    },
+                    &menuSeen);
+                pickNextMenuAction(QStringLiteral("Change key"), &found, &texts);
+                contextMenu(strip, readout.rect.center());
+            }
+            check(found && menuSeen && menuTitle == QStringLiteral("Change Key") &&
+                      menuPreset == SongKey{-3, false} &&
+                      texts == QStringList{QStringLiteral("Change key…"),
+                                           QStringLiteral("Hide Markers")} &&
+                      undo->index() == before,
+                  "usability: the gutter readout's menu does not offer Change key… for its key");
+        }
+        const QPointF off(readout.rect.right() + 6, midY);
+        bool stray = false;
+        {
+            DialogAnswerer none([](QDialog *) { return false; }, &stray, 300, false);
+            click(strip, off);
+            waitMs(400);
+        }
+        check(!stray && off.x() < kGutterW,
+              "usability: a gutter click off the readout opened a dialog");
+        doc.setLocked(true);
+        {
+            DialogAnswerer none([](QDialog *) { return false; }, &stray, 300, false);
+            click(strip, readout.rect.center());
+            waitMs(400);
+        }
+        check(!stray, "usability: a locked song's gutter readout opened the picker");
+        {
+            bool found = true;
+            QStringList texts;
+            pickNextMenuAction(QStringLiteral("Change key"), &found, &texts);
+            contextMenu(strip, readout.rect.center());
+            check(!found && texts == QStringList{QStringLiteral("Hide Markers")},
+                  "usability: a locked song's gutter readout menu offered Change key…");
+        }
+        doc.setLocked(false);
+    }
+
+    // No key in force (before the first, or none at all): nothing shown.
+    {
+        undo->undo();
+        undo->undo(); // the two keys
+        view.commitEditCursor(bar);
+        check(view.keySignatures().empty() && view.markerKeyReadout().text.isEmpty() &&
+                  view.markerKeyReadout().rect.isEmpty(),
+              "usability: the gutter shows a key in a keyless song");
+    }
+    while (undo->index() > base)
+        undo->undo();
+}
+
 void checkChordStrip(const SongInfo &info, uint64_t bar)
 {
     QString error;
@@ -3122,9 +3775,30 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
         bool ok = rec.keys() == std::vector<int>{57, 60, 64, 67} && rec.keys(true).empty();
         for (const Emitted &e : rec.list)
             ok = ok && e.track == track && e.velocity == 100 && e.samples == samples &&
-                 e.volume == view.auditionVolume(track, am) && e.pan == view.auditionPan(track, am);
+                 e.volume == kM4aMaxVolume && e.pan == view.auditionPan(track, am);
         check(ok && samples >= 19200 && samples <= 57600,
               "chords: a click on Am7 did not play A C E G for about a beat");
+        // The level is fixed: the track's VOL automation at the marker (a
+        // fade to silence here) does not reach the chord; its PAN does.
+        {
+            const int before = undo->index();
+            doc.addLanePoint(track, 7, am, 0);
+            doc.addLanePoint(track, 10, am, 100);
+            check(view.auditionVolume(track, am) == 0 && view.auditionPan(track, am) == 36,
+                  "chords: the VOL 0 / PAN 100 probe points did not land");
+            rec.list.clear();
+            click(strip, bandPoint(am));
+            bool fixed = rec.keys() == std::vector<int>{57, 60, 64, 67};
+            for (const Emitted &e : rec.list) {
+                if (e.velocity > 0)
+                    fixed = fixed && e.volume == kM4aMaxVolume && e.pan == 36;
+            }
+            check(fixed, "chords: the chord audition followed the track's VOL automation, or "
+                         "dropped its PAN");
+            while (undo->index() > before)
+                undo->undo();
+            rec.list.clear();
+        }
         // The clamp: a slow tempo plays 1.2 s, a fast one 0.4 s.
         for (const auto &[bpm, want] : {std::pair<int, quint32>{30, 57600}, {240, 19200}}) {
             doc.setStartTempo(bpm);
@@ -4449,6 +5123,33 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
         doc.setLocked(false);
     }
 
+    // Typing in the marker editor (usability fixes 2026-12-21): through the
+    // window's real key path, Shift+M (markers.add_at_cursor) and M (the
+    // roll's mute) are text, not commands, and the editor stays open.
+    {
+        SongDocument &doc = m_active->doc;
+        const uint64_t bar = uint64_t(doc.smf().division) * 4;
+        activateWindow();
+        QCoreApplication::processEvents();
+        view.commitEditCursor(bar + bar / 2);
+        const auto markersBefore = markerList(doc);
+        const uint32_t mute = view.muteMask();
+        const int before = doc.undoStack()->index();
+        view.addMarkerAtEditCursor();
+        auto *ed = strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+        if (check(ed && !ed->isHidden() && QApplication::focusWidget() == ed,
+                  "typing: the window's marker editor did not take the keyboard")) {
+            realType(ed, QStringLiteral("Mm"));
+            check(!ed->isHidden() && QApplication::focusWidget() == ed &&
+                      ed->text() == QStringLiteral("Mm") && view.muteMask() == mute &&
+                      markerList(doc) == markersBefore && doc.undoStack()->index() == before,
+                  "typing: Shift+M or M in the marker editor ran a command");
+            realClick(ed, Qt::Key_Escape);
+            check(ed->isHidden() && markerList(doc) == markersBefore,
+                  "typing: Escape did not close the window's marker editor");
+        }
+    }
+
     // Chord audition on the live engine (docs/markers/PLAN.md M10, M11): a
     // DirectSound track sounds the whole chord at once; a CGB track plays
     // it as an upward arpeggio, one note at a time; the Audio page's
@@ -4730,6 +5431,7 @@ int runMarkerCheck(const QString &projectRoot, const QString &songLabel, const Q
     checkStrip(*info, bar);
     checkNavigation(*info, bar);
     checkKeyStrip(*info, bar);
+    checkUsability(*info, bar);
     checkChordStrip(*info, bar);
     checkChordGuide(*info, bar);
     checkFromSelection(*info, bar);

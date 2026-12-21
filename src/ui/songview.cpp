@@ -8807,11 +8807,12 @@ class MarkerStrip : public TimelineSurface
         return m_layout;
     }
 
-    // The key chips (docs/markers/PLAN.md M16): each just right of the band
-    // edge at its tick, a pixel inside the row, as wide as "Key: A minor";
-    // the next chip or marker edge clips it (elided, then bare), so a chip
-    // never hides where another region starts. Off-screen chips keep their
-    // tick but skip the font work.
+    // The key chips (docs/markers/PLAN.md M16): each a compact pill just
+    // right of the band edge at its tick, a pixel inside the row, showing
+    // the key's short name ("Am", "F#", "Bbm") so it leaves the row to the
+    // markers; the next chip or marker edge clips it (elided, then bare),
+    // so a chip never hides where another region starts. Off-screen chips
+    // keep their tick but skip the font work.
     std::vector<KeyChip> computeChips() const
     {
         std::vector<KeyChip> out;
@@ -8834,6 +8835,7 @@ class MarkerStrip : public TimelineSurface
             chip.tick = keys[i].tick;
             chip.key = keys[i].key;
             chip.text = SongView::tr("Key: %1").arg(keys[i].key.name());
+            const QString shown = keys[i].key.shortName();
             out.push_back(chip);
             const qreal x = m_sv->displayX(double(chip.tick), kGutterW, dpr) + 2 * px;
             // Room up to the next chip or marker edge, whichever is first.
@@ -8851,15 +8853,18 @@ class MarkerStrip : public TimelineSurface
             if (!fm)
                 fm.emplace(labelFont());
             KeyChip &laid = out.back();
-            qreal w = fm->horizontalAdvance(chip.text) + 2 * pad;
+            qreal w = fm->horizontalAdvance(shown) + 2 * pad;
             if (w <= avail) {
-                laid.label = chip.text;
+                laid.label = shown;
             } else {
                 const QString elided =
-                    fm->elidedText(chip.text, Qt::ElideRight, std::max(qreal(0), avail - 2 * pad));
-                if (!elided.isEmpty() && elided != ellipsis) {
+                    fm->elidedText(shown, Qt::ElideRight, std::max(qreal(0), avail - 2 * pad));
+                // Qt hands back a single letter unelided however narrow
+                // the room: text that would overflow the pill goes bare.
+                if (!elided.isEmpty() && elided != ellipsis &&
+                    fm->horizontalAdvance(elided) + 2 * pad <= avail) {
                     laid.label = elided;
-                    w = std::min(avail, fm->horizontalAdvance(elided) + 2 * pad);
+                    w = fm->horizontalAdvance(elided) + 2 * pad;
                 } else {
                     w = std::min(avail, 2 * pad);
                 }
@@ -9080,6 +9085,10 @@ class MarkerStrip : public TimelineSurface
         p.setPen(themes::color(themes::Role::song_view_secondary_text));
         p.drawText(QRect(0, 0, kGutterW - inset, height()), Qt::AlignVCenter | Qt::AlignRight,
                    SongView::tr("Markers"));
+        // The key in force here (M16), in the gutter: the strip's pills
+        // mark where keys change, this says which one holds now.
+        if (const KeyReadout readout = keyReadout(); !readout.text.isEmpty())
+            p.drawText(readout.rect, Qt::AlignVCenter | Qt::AlignLeft, readout.text);
         if (!m_sv->timeline())
             return;
 
@@ -9171,9 +9180,15 @@ class MarkerStrip : public TimelineSurface
     void mousePressEvent(QMouseEvent *event) override
     {
         m_clickArmed = false;
-        if (event->button() != Qt::LeftButton || !m_sv->timeline() ||
-            event->position().x() < kGutterW)
+        m_readoutArmed = false;
+        if (event->button() != Qt::LeftButton || !m_sv->timeline())
             return;
+        if (event->position().x() < kGutterW) {
+            // The gutter's key readout: a click opens the key picker on the
+            // key in force (on release, so the picker never eats it).
+            m_readoutArmed = editable() && keyReadout().rect.contains(event->position());
+            return;
+        }
         const std::vector<MarkerBand> layout = bands();
         // A key chip covers the edge beside it: a press there is a band
         // click (M16: a chip never swallows navigation), never a move, and
@@ -9235,7 +9250,10 @@ class MarkerStrip : public TimelineSurface
         const std::vector<MarkerBand> layout = bands();
         const bool overEdge = editable() && chipAt(chips(), event->position()) < 0 &&
                               hitEdge(layout, event->position()) >= 0;
-        setCursor(overEdge ? Qt::SplitHCursor : Qt::ArrowCursor);
+        const bool overReadout = editable() && event->position().x() < kGutterW &&
+                                 keyReadout().rect.contains(event->position());
+        setCursor(overEdge ? Qt::SplitHCursor
+                           : (overReadout ? Qt::PointingHandCursor : Qt::ArrowCursor));
         const QString tip = toolTipAt(layout, event->position());
         if (tip.isEmpty())
             QToolTip::hideText();
@@ -9249,6 +9267,12 @@ class MarkerStrip : public TimelineSurface
     {
         if (event->button() != Qt::LeftButton)
             return;
+        if (std::exchange(m_readoutArmed, false)) {
+            const KeyReadout readout = keyReadout();
+            if (editable() && readout.rect.contains(event->position()))
+                m_sv->editKeyAt(readout.tick);
+            return;
+        }
         if (std::exchange(m_clickArmed, false) && m_sv->timeline()) {
             m_dragging = false;
             m_sv->markerRegionClicked(m_clickTick);
@@ -9274,6 +9298,7 @@ class MarkerStrip : public TimelineSurface
         // already placed the cursor; the second release is no click.
         m_dragging = false;
         m_clickArmed = false;
+        m_readoutArmed = false;
         if (event->button() != Qt::LeftButton || !m_sv->timeline() ||
             event->position().x() < kGutterW)
             return;
@@ -9307,7 +9332,7 @@ class MarkerStrip : public TimelineSurface
             beginEdit(layout[size_t(hit)].tick);
             return;
         }
-        beginEdit(snappedTickAt(event));
+        beginEdit(addTickAt(event->position(), keyChips, event->modifiers() & Qt::AltModifier));
     }
 
     void contextMenuEvent(QContextMenuEvent *event) override
@@ -9328,10 +9353,23 @@ class MarkerStrip : public TimelineSurface
         const std::vector<MarkerBand> layout = bands();
         const std::vector<KeyChip> keyChips = chips();
         const int chip = onTimeline ? chipAt(keyChips, pos) : -1;
-        int hit = onTimeline && chip < 0 ? hitEdge(layout, pos) : -1;
-        if (hit < 0 && onTimeline && chip < 0)
-            hit = bandAt(layout, pos);
-        const uint64_t addTick =
+        int hit = -1;
+        if (chip >= 0) {
+            // On a pill the marker actions are its own tick's: the marker
+            // sharing it, or adding one there.
+            for (size_t i = 0; i < layout.size(); i++) {
+                if (layout[i].tick == keyChips[size_t(chip)].tick)
+                    hit = int(i);
+            }
+        } else if (onTimeline) {
+            hit = hitEdge(layout, pos);
+            if (hit < 0)
+                hit = bandAt(layout, pos);
+        }
+        const uint64_t addTick = chip >= 0 ? keyChips[size_t(chip)].tick
+                                           : (onTimeline ? addTickAt(pos, keyChips, false) : 0);
+        // A key goes on the plain snapped line (beside a pill too).
+        const uint64_t snappedTick =
             onTimeline ? m_sv->snapTick(m_sv->tickAtContentX(pos.x() - kGutterW)) : 0;
 
         QMenu menu(this);
@@ -9342,12 +9380,25 @@ class MarkerStrip : public TimelineSurface
         QAction *removeKey = nullptr;
         // With no key yet the first one is the song key, at tick 0 (M16).
         const bool songKey = m_sv->keySignatures().empty();
-        const uint64_t keyTick = songKey ? 0 : addTick;
-        if (chip >= 0) {
-            // A chip's own menu: its key, nothing of the band under it.
+        const uint64_t keyTick = songKey ? 0 : snappedTick;
+        uint64_t changeTick = chip >= 0 ? keyChips[size_t(chip)].tick : 0;
+        if (!onTimeline) {
+            // The gutter's key readout: its key, as its click.
+            if (const KeyReadout readout = keyReadout(); canEdit && readout.rect.contains(pos)) {
+                changeKey = menu.addAction(SongView::tr("Change key…"));
+                changeTick = readout.tick;
+            }
+        } else if (chip >= 0) {
+            // A pill's menu: its key, then the marker at its tick (below),
+            // or adding one there (a key never blocks a marker).
             if (canEdit) {
                 changeKey = menu.addAction(SongView::tr("Change key…"));
                 removeKey = menu.addAction(SongView::tr("Remove key"));
+                if (hit < 0) {
+                    menu.addSeparator();
+                    add = menu.addAction(SongView::tr("Add marker here…"));
+                    add->setEnabled(!markerAt(addTick) && doc && addTick <= doc->markerTickLimit());
+                }
             }
         } else if (onTimeline && canEdit) {
             add = menu.addAction(SongView::tr("Add marker here…"));
@@ -9386,7 +9437,7 @@ class MarkerStrip : public TimelineSurface
         else if (chosen == setKey)
             m_sv->editKeyAt(keyTick);
         else if (chosen == changeKey)
-            m_sv->editKeyAt(keyChips[size_t(chip)].tick);
+            m_sv->editKeyAt(changeTick);
         else if (chosen == removeKey && doc)
             doc->deleteKey(keyChips[size_t(chip)].tick);
         else if (chosen == rename)
@@ -9401,6 +9452,14 @@ class MarkerStrip : public TimelineSurface
 
     void keyPressEvent(QKeyEvent *event) override
     {
+        // A key the open editor left unhandled (a bare Shift, Ctrl or Alt,
+        // an arrow at the text's end, F-keys) propagates here: it is still
+        // the editor's. Sending it on to the roll would take the keyboard
+        // from the editor, closing it mid-word (Shift for a capital letter).
+        if (editing()) {
+            event->accept();
+            return;
+        }
         const auto &keys = keymap::Registry::instance();
         if (m_hasFocusMarker && editable()) {
             if (event->key() == Qt::Key_F2 && event->modifiers() == Qt::NoModifier) {
@@ -9440,6 +9499,12 @@ class MarkerStrip : public TimelineSurface
 
     void keyReleaseEvent(QKeyEvent *event) override
     {
+        // The editor's, as in keyPressEvent (the pencil key's release is
+        // seen in eventFilter).
+        if (editing()) {
+            event->accept();
+            return;
+        }
         if (!m_sv->handleEditKeyRelease(event))
             QWidget::keyReleaseEvent(event);
     }
@@ -9463,6 +9528,12 @@ class MarkerStrip : public TimelineSurface
 
     bool eventFilter(QObject *watched, QEvent *event) override
     {
+        // QLineEdit keeps every key release (none reaches keyReleaseEvent):
+        // the momentary pencil key held since before the editor opened ends
+        // here. handleEditKeyRelease only acts on that key and only touches
+        // the lanes' mode, never the focus; the editor still gets it.
+        if (watched == m_editor && event->type() == QEvent::KeyRelease)
+            m_sv->handleEditKeyRelease(static_cast<QKeyEvent *>(event));
         if (watched == m_editor && event->type() == QEvent::KeyPress) {
             auto *keyEvent = static_cast<QKeyEvent *>(event);
             if (keyEvent->key() == Qt::Key_Escape) {
@@ -9508,10 +9579,41 @@ class MarkerStrip : public TimelineSurface
         return false;
     }
 
-    uint64_t snappedTickAt(const QMouseEvent *event) const
+    // Where adding a marker at pos (a double-click off every label, the
+    // menu's Add marker here…) puts it: the snapped grid line (fine = the
+    // clock grid), except beside a key pill (M16) with no marker at its
+    // tick. The pill hides the key's tick and the lines just after it, so
+    // its right edge stands in for the key's tick: between that edge and
+    // the first grid line visible right of it, the nearer of the two wins
+    // (the key's tick on a tie). A visible line is always reachable, and a
+    // key never keeps a marker off its tick.
+    uint64_t addTickAt(QPointF pos, const std::vector<KeyChip> &keyChips, bool fine) const
     {
-        return m_sv->snapTick(m_sv->tickAtContentX(event->position().x() - kGutterW),
-                              event->modifiers() & Qt::AltModifier);
+        const uint64_t snapped = m_sv->snapTick(m_sv->tickAtContentX(pos.x() - kGutterW), fine);
+        const qreal dpr = devicePixelRatioF();
+        for (const KeyChip &chip : keyChips) {
+            const qreal edge = chip.rect.right();
+            if (chip.rect.isEmpty() || pos.x() < edge || markerAt(chip.tick))
+                continue;
+            // The first grid line at or right of the pill's edge.
+            const double edgeTick = std::max(0.0, m_sv->tickAtContentX(edge - kGutterW));
+            uint64_t line;
+            if (fine) {
+                const uint64_t g = std::max<uint64_t>(1, m_sv->fineGridTicks());
+                line = uint64_t(std::ceil(edgeTick / double(g))) * g;
+            } else {
+                line = m_sv->snapTickDown(edgeTick);
+                for (int guard = 0; guard < 4 && m_sv->displayX(double(line), kGutterW, dpr) < edge;
+                     guard++)
+                    line = m_sv->snapTickDown(double(line + m_sv->snapTicksAt(line)));
+            }
+            line = std::max(line, chip.tick + 1);
+            const qreal lineX = m_sv->displayX(double(line), kGutterW, dpr);
+            if (pos.x() >= lineX)
+                continue; // at or past a visible line: the grid as everywhere
+            return pos.x() - edge <= lineX - pos.x() ? chip.tick : line;
+        }
+        return snapped;
     }
 
     // The band whose left edge is within reach of pos (the nearest), -1
@@ -9562,6 +9664,12 @@ class MarkerStrip : public TimelineSurface
     QString toolTipAt(const std::vector<MarkerBand> &layout, QPointF pos) const
     {
         if (pos.x() < kGutterW) {
+            if (const KeyReadout readout = keyReadout(); readout.rect.contains(pos)) {
+                const std::optional<SongKey> key = m_sv->keyAt(readout.tick);
+                const QString name = key ? key->name() : readout.text;
+                return editable() ? SongView::tr("Key here: %1 · click to change").arg(name)
+                                  : SongView::tr("Key here: %1").arg(name);
+            }
             return editable() ? SongView::tr("Markers: double-click to add one · drag an edge to "
                                              "move it · right-click for more")
                               : QString();
@@ -9611,6 +9719,52 @@ class MarkerStrip : public TimelineSurface
   public:
     // SongView::markerToolTip: the tooltip a hover at pos shows.
     QString toolTipFor(QPointF pos) const { return toolTipAt(bands(), pos); }
+
+    // The gutter readout (SongView::markerKeyReadout): the key in force at
+    // the strip's position (the current marker's, M7), left in the gutter
+    // with the row's "Markers" title right; the longest form that fits
+    // between them. Nothing without a key in force.
+    KeyReadout keyReadout() const
+    {
+        KeyReadout out;
+        if (!m_sv->timeline())
+            return out;
+        const uint64_t at = m_sv->markerPositionTick();
+        const DocKeySig *sig = nullptr;
+        for (const DocKeySig &k : m_sv->keySignatures()) {
+            if (k.tick > at)
+                break;
+            sig = &k;
+        }
+        if (!sig)
+            return out;
+        // Paint and every hover ask: the font work only when the key, the
+        // font or the row changed.
+        if (m_readoutCache.valid && m_readoutCache.tick == sig->tick &&
+            m_readoutCache.key == sig->key && m_readoutCache.height == height() &&
+            m_readoutCache.font == font())
+            return m_readoutCache.readout;
+        const QFontMetricsF fm(beatRulerFont(font()));
+        const qreal inset = lyt::space(Space::Two);
+        const qreal titleW = fm.horizontalAdvance(SongView::tr("Markers"));
+        const qreal avail = kGutterW - 3 * inset - titleW;
+        for (const QString &text : {SongView::tr("Key: %1").arg(sig->key.name()), sig->key.name(),
+                                    sig->key.shortName()}) {
+            const qreal w = fm.horizontalAdvance(text);
+            if (w <= avail) {
+                out.text = text;
+                out.rect = QRectF(inset, 0, std::ceil(w), height() - lyt::singlePixel());
+                out.tick = sig->tick;
+                break;
+            }
+        }
+        m_readoutCache = {true, sig->tick, sig->key, height(), font(), out};
+        return out;
+    }
+
+    // SongView::updateCurrentKey: the key in force moved; only the gutter
+    // shows it.
+    void keyReadoutChanged() { invalidateContent(QRegion(0, 0, kGutterW, height())); }
 
   private:
     void focusMarker(uint64_t tick)
@@ -9684,8 +9838,19 @@ class MarkerStrip : public TimelineSurface
     uint64_t m_focusTick = 0; // the marker F2/Delete act on (with m_hasFocusMarker)
     bool m_dragging = false;  // left press on an edge: a move, committed on release
     bool m_dragStarted = false;
-    bool m_clickArmed = false; // left press on a band, not yet a drag (armClick)
-    uint64_t m_clickTick = 0;  // that band's marker
+    bool m_clickArmed = false;   // left press on a band, not yet a drag (armClick)
+    uint64_t m_clickTick = 0;    // that band's marker
+    bool m_readoutArmed = false; // left press on the gutter's key readout
+    // keyReadout()'s last answer and what it was computed from.
+    struct ReadoutCache {
+        bool valid = false;
+        uint64_t tick = 0;
+        SongKey key;
+        int height = 0;
+        QFont font;
+        KeyReadout readout;
+    };
+    mutable ReadoutCache m_readoutCache;
     uint64_t m_dragFrom = 0;
     uint64_t m_dragTick = 0;
     QPointF m_pressPos;
@@ -10804,6 +10969,8 @@ void SongView::updateCurrentKey()
     if (key == m_currentKey)
         return;
     m_currentKey = key;
+    if (m_markerStrip)
+        m_markerStrip->keyReadoutChanged(); // the gutter names it
     emit currentKeyChanged();
 }
 
@@ -10941,6 +11108,10 @@ namespace {
 
 // docs/markers/PLAN.md M10.
 constexpr int kChordAuditionVelocity = 100;
+// The raw VOL a chord audition plays at, whatever the track's VOL automation
+// says at the marker: the level a track that never sets a volume plays at
+// (mid2agb primes every track with VOL 127, see trackRawVolumeAt).
+constexpr int kChordAuditionVolume = kM4aMaxVolume;
 constexpr double kChordAuditionMinSeconds = 0.4;
 constexpr double kChordAuditionMaxSeconds = 1.2;
 constexpr int kChordArpStepMs = 80; // a mono voice's arpeggio, per note
@@ -10996,12 +11167,15 @@ bool SongView::auditionChordMarker(uint64_t tick)
     // A CGB channel sounds one note at a time: arpeggiate when any of the
     // chord's keys would land on one (a keysplit resolves per key). The
     // full voicing decides it; a DirectSound chord then fits the engine's
-    // PCM channels (M11), an arpeggio needs only one.
+    // PCM channels (M11), an arpeggio needs only one. Resolved at the
+    // level the chord sounds at (kChordAuditionVolume, master folded in),
+    // not the track's VOL there.
     const VoiceContext context = voiceContext(tick);
+    const int master = m_document ? m_document->cfg().masterVolume : kM4aMaxVolume;
+    const uint8_t level = m4aEffectiveTrackVolume(kChordAuditionVolume, master);
     bool mono = false;
     for (const int key : chord::voicing(*chordHere)) {
-        if (VelocityMap::resolve(context.voice, uint8_t(key), context.trackVolume, context.trackPan)
-                .isPsg())
+        if (VelocityMap::resolve(context.voice, uint8_t(key), level, context.trackPan).isPsg())
             mono = true;
     }
     const std::vector<int> keys =
@@ -11030,7 +11204,11 @@ bool SongView::auditionChordMarker(uint64_t tick)
     }
 
     m_chordAudTrack = track;
-    m_chordAudVolume = auditionVolume(track, tick);
+    // A fixed VOL, not the track's automation at the marker: a chord in a
+    // faded or silent passage must still be heard. The engine folds the
+    // song's master volume in, as for every audition. PAN follows the
+    // track.
+    m_chordAudVolume = kChordAuditionVolume;
     m_chordAudPan = auditionPan(track, tick);
     if (!mono) {
         for (const int key : keys)
@@ -11145,6 +11323,11 @@ QString SongView::markerToolTip(QPointF pos) const
 std::vector<songview::KeyChip> SongView::keyChips() const
 {
     return m_markerStrip->chips();
+}
+
+songview::KeyReadout SongView::markerKeyReadout() const
+{
+    return m_markerStrip->keyReadout();
 }
 
 bool SongView::editKeyAt(uint64_t tick)

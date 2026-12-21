@@ -43,6 +43,11 @@ QString SongKey::name() const
     return tonicName() + (minor ? QStringLiteral(" minor") : QStringLiteral(" major"));
 }
 
+QString SongKey::shortName() const
+{
+    return minor ? tonicName() + QLatin1Char('m') : tonicName();
+}
+
 std::array<int, 7> SongKey::scalePitchClasses() const
 {
     static constexpr int kMajor[7] = {0, 2, 4, 5, 7, 9, 11};

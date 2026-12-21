@@ -84,13 +84,24 @@ everything else. Hide the row with `View -> Markers`.
 
 The Markers row can also show the song's key. Right-click the row and choose
 *Set song key...* to pick a key (a tonic and Major or Minor). It shows as a small
-"Key: A minor" tag at the start of the song. If the key changes partway through,
-right-click where it changes and choose *Set key here...*; each change gets its own
-tag, and the key lasts until the next one.
+tag with the key's short name, like "Am" for A minor or "Bb" for B-flat major, at
+the start of the song. If the key changes partway through, right-click where it
+changes and choose *Set key here...*; each change gets its own tag, and the key
+lasts until the next one. Hover a tag for the key's full name.
+
+The left end of the row, beside "Markers", says which key you're in ("Key: A
+minor"): the key at the playhead while playing, or at the edit cursor while
+stopped. Click it to change that key.
 
 Right-click a key tag (or double-click it) to change it, or right-click it and
 choose *Remove key*. Clicking a tag works like clicking the marker under it. The
 song's starting key is also in [Song Settings](song-settings.md).
+
+A key tag never stops you putting a marker at the same spot. Double-click just to
+the right of a tag to add a marker exactly where the key changes, or right-click the
+tag and choose *Add marker here...*. When a marker is already there, the tag's
+right-click menu also renames, deletes or selects it, and you can still drag the
+marker by its edge just left of the tag.
 
 Keys where the same notes have two spellings, like F# major and Gb major, are
 offered both ways, so the key reads the way you think of it. Keys are saved in the
@@ -149,7 +160,9 @@ major `bVI` is Bb, not A#, and `#IV` is G#. The ` · ` part is only shown, never
 saved in the marker. Hover over a chord marker to see its notes and numeral.
 
 Clicking a chord marker also plays the chord, for about a beat, on the selected
-track's instrument. Square, wave and noise instruments can only play one note at a
+track's instrument, at full track volume so you hear it even where the track is
+faded out or silent (it still follows the track's panning and the song's master
+volume). Square, wave and noise instruments can only play one note at a
 time, so they play it as a quick arpeggio. Other instruments play the notes
 together, up to the polyphony set in `Edit -> Settings -> Audio`; a big chord
 like a 13th leaves out its 5th and then its upper notes to fit, keeping the

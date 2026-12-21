@@ -649,13 +649,30 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   30 signatures as their signature spells them ("A minor", "Bb major", "F# major";
   the enharmonic pairs sf ±5/±6/±7 are distinct keys) and gives the major or
   natural-minor scale's pitch classes. Each key change paints in the marker strip
-  as a chip "Key: A minor" at its tick (`song_view_key_chip`, outline
-  `song_view_key_chip_border`): a band label starting under a chip shifts right of
-  it, the next chip or marker edge clips a chip (elided, then bare), and
-  off-screen chips skip the text work. A chip takes the hit inside its rect: a
-  click there is the band click (the cursor to the region start), never an edge
-  drag, and never focuses the marker under it; a double-click or right-click → Change key… opens the key picker, Remove
-  key deletes it. Right-click elsewhere on the strip → Set key here… (the snapped
+  as a compact pill at its tick (2 px right of the band edge) with the key's short
+  name, `SongKey::shortName()` ("Am", "F#", "Bbm"; tooltip "Key: A minor")
+  (`song_view_key_chip`, outline `song_view_key_chip_border`): a band label starting
+  under a pill shifts right of it, the next pill or marker edge clips a pill (elided,
+  then bare), and off-screen pills skip the text work. A pill takes the hit inside
+  its rect: a click there is the band click (the cursor to the region start), never
+  an edge drag, and never focuses the marker under it; Ctrl+double-click selects the
+  region under it; a double-click or right-click → Change key… opens the key picker,
+  Remove key deletes it. The edge's grab reach left of the pill still drags the
+  marker at its tick. A key never keeps a marker off its tick: the pill's menu goes
+  on with the marker at its tick (Rename / Delete / Select region) or, with none
+  there, Add marker here… at the pill's tick. A pill hides its tick and the grid
+  lines just after it, so when no marker is at its tick its right edge stands in
+  for the key's tick: adding a marker (double-click, Add marker here…) between that
+  edge and the first grid line visible right of it goes to the nearer of the two
+  (the key's tick on a tie), at or past that line the grid applies as everywhere;
+  Alt measures against the clock grid. Set key here… always uses the plain snapped
+  line, beside a pill too. The strip's gutter reads the key in force at
+  `markerPositionTick()` (`SongView::markerKeyReadout`), left of the "Markers" title
+  in `song_view_secondary_text`: "Key: A minor", or "A minor" / "Am" where that does
+  not fit, nothing with no key in force; it repaints only the gutter, when
+  `updateCurrentKey` sees the key change (playback, cursor, key edits, undo), and a
+  click on it, or its right-click → Change key… (editable songs), opens the picker
+  on that key signature. Right-click elsewhere on the strip → Set key here… (the snapped
   tick, the picker preset to the key in force; choosing the key already in force
   there writes nothing) — or, while the song has no key, Set song key… at tick 0. The picker: tonic (the mode's 15 signatures by pitch
   class, both spellings of an enharmonic pair) and Major / Minor; switching mode
@@ -710,7 +727,10 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   the slash bass doubles, the perfect 5th, a natural 11th, a natural 9th, the root
   under a slash bass, a natural 13th, altered tensions, the 6th/7th, an altered 5th
   (or a power chord's 5th), the 3rd/sus tone, the root; the bass never
-  (`chord::voicing(chord, maxNotes)`); on the selected track at its VOL/PAN at the marker for a
+  (`chord::voicing(chord, maxNotes)`); on the selected track at a fixed raw VOL 127
+  (`kM4aMaxVolume`, a track's level before any VOL event; the engine applies the
+  song's master volume as for every audition, the track's VOL automation never) and
+  its PAN at the marker, for a
   beat at the tempo there (0.4–1.2 s) through the live engine's timed previews. A
   CGB voice (any chord key resolving to square/wave/noise) gets an upward arpeggio,
   80 ms a note (less when the length is short), the last ringing to the end, timed by
