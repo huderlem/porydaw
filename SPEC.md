@@ -730,8 +730,9 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   (`chord::voicing(chord, maxNotes)`); on the selected track at a fixed raw VOL 100
   (`kChordAuditionVolume`, below a fresh track's 127 for mixer headroom; the engine
   applies the song's master volume as for every audition, the track's VOL
-  automation never) and
-  its PAN at the marker, for a
+  automation never) and centred (`kChordAuditionPan`, an explicit centre: the
+  track's PAN automation never; hard-panned, a chord's one-side sum wrapped in the
+  mixer's 8-bit lanes), for a
   beat at the tempo there (0.4–1.2 s) through the live engine's timed previews. A
   CGB voice (any chord key resolving to square/wave/noise) gets an upward arpeggio,
   80 ms a note (less when the length is short), the last ringing to the end, timed by

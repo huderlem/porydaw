@@ -11113,6 +11113,13 @@ constexpr int kChordAuditionVelocity = 100;
 // trackRawVolumeAt): the m4a mixer sums channels into 8-bit lanes that wrap
 // rather than clip, and up to five notes of a loud chord at 127 crackled.
 constexpr int kChordAuditionVolume = 100;
+// The PAN a chord audition plays at, whatever the track's PAN automation
+// says: centre, in engine units (-64..63, the CC10 byte less 64). An
+// explicit value, not M4A_AUDITION_PAN_NONE (that takes the live engine
+// track's current pan). Hard-panned, every note's gain on one side nearly
+// doubles (volMR/volML at |pan| 64 vs 0), and a loud chord's sum wrapped in
+// the mixer's 8-bit lanes: audible crackles.
+constexpr int kChordAuditionPan = 0;
 constexpr double kChordAuditionMinSeconds = 0.4;
 constexpr double kChordAuditionMaxSeconds = 1.2;
 constexpr int kChordArpStepMs = 80; // a mono voice's arpeggio, per note
@@ -11169,14 +11176,15 @@ bool SongView::auditionChordMarker(uint64_t tick)
     // chord's keys would land on one (a keysplit resolves per key). The
     // full voicing decides it; a DirectSound chord then fits the engine's
     // PCM channels (M11), an arpeggio needs only one. Resolved at the
-    // level the chord sounds at (kChordAuditionVolume, master folded in),
-    // not the track's VOL there.
+    // level and pan the chord sounds at (kChordAuditionVolume, master
+    // folded in, and kChordAuditionPan), not the track's VOL and PAN there.
     const VoiceContext context = voiceContext(tick);
     const int master = m_document ? m_document->cfg().masterVolume : kM4aMaxVolume;
     const uint8_t level = m4aEffectiveTrackVolume(kChordAuditionVolume, master);
     bool mono = false;
     for (const int key : chord::voicing(*chordHere)) {
-        if (VelocityMap::resolve(context.voice, uint8_t(key), level, context.trackPan).isPsg())
+        if (VelocityMap::resolve(context.voice, uint8_t(key), level, int8_t(kChordAuditionPan))
+                .isPsg())
             mono = true;
     }
     const std::vector<int> keys =
@@ -11205,12 +11213,12 @@ bool SongView::auditionChordMarker(uint64_t tick)
     }
 
     m_chordAudTrack = track;
-    // A fixed VOL, not the track's automation at the marker: a chord in a
-    // faded or silent passage must still be heard. The engine folds the
-    // song's master volume in, as for every audition. PAN follows the
-    // track.
+    // A fixed VOL and a centred PAN, not the track's automation at the
+    // marker: a chord in a faded or silent passage must still be heard, and
+    // a hard-panned one crackled. The engine folds the song's master volume
+    // in, as for every audition.
     m_chordAudVolume = kChordAuditionVolume;
-    m_chordAudPan = auditionPan(track, tick);
+    m_chordAudPan = kChordAuditionPan;
     if (!mono) {
         for (const int key : keys)
             startChordAudKey(key, total);

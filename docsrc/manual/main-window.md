@@ -161,8 +161,8 @@ saved in the marker. Hover over a chord marker to see its notes and numeral.
 
 Clicking a chord marker also plays the chord, for about a beat, on the selected
 track's instrument, at a fixed volume so you hear it even where the track is
-faded out or silent (it still follows the track's panning and the song's master
-volume). Square, wave and noise instruments can only play one note at a
+faded out or silent, and always centred, whatever the track's panning there (it
+still follows the song's master volume). Square, wave and noise instruments can only play one note at a
 time, so they play it as a quick arpeggio. Other instruments play the notes
 together, up to the polyphony set in `Edit -> Settings -> Audio`; a big chord
 like a 13th leaves out its 5th and then its upper notes to fit, keeping the

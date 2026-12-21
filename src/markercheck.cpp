@@ -170,7 +170,8 @@
 // (announced once per change, also for a rename of the current marker);
 // tooltips; a band click places the cursor and plays the voicing for a beat
 // at VOL 100 whatever the track's VOL automation there (a VOL 0 point at
-// the marker included) and the track's PAN, the next click releases it
+// the marker included) and centred whatever its PAN (a PAN 100 point
+// included), the next click releases it
 // first; nothing for
 // N.C., plain labels, unresolved numerals, the preference off or a latched
 // take; it plays during playback and on a locked song; zooming out drops the
@@ -3778,11 +3779,12 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
         bool ok = rec.keys() == std::vector<int>{57, 60, 64, 67} && rec.keys(true).empty();
         for (const Emitted &e : rec.list)
             ok = ok && e.track == track && e.velocity == 100 && e.samples == samples &&
-                 e.volume == kChordAuditionVolume && e.pan == view.auditionPan(track, am);
+                 e.volume == kChordAuditionVolume && e.pan == 0;
         check(ok && samples >= 19200 && samples <= 57600,
               "chords: a click on Am7 did not play A C E G for about a beat");
         // The level is fixed: the track's VOL automation at the marker (a
-        // fade to silence here) does not reach the chord; its PAN does.
+        // fade to silence here) does not reach the chord, nor does its PAN
+        // (hard right here): the chord plays centred.
         {
             const int before = undo->index();
             doc.addLanePoint(track, 7, am, 0);
@@ -3794,10 +3796,10 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
             bool fixed = rec.keys() == std::vector<int>{57, 60, 64, 67};
             for (const Emitted &e : rec.list) {
                 if (e.velocity > 0)
-                    fixed = fixed && e.volume == kChordAuditionVolume && e.pan == 36;
+                    fixed = fixed && e.volume == kChordAuditionVolume && e.pan == 0;
             }
-            check(fixed, "chords: the chord audition followed the track's VOL automation, or "
-                         "dropped its PAN");
+            check(fixed, "chords: the chord audition followed the track's VOL or PAN "
+                         "automation");
             while (undo->index() > before)
                 undo->undo();
             rec.list.clear();

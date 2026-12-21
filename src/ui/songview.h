@@ -588,7 +588,7 @@ class SongView : public QWidget
     // Plays the chord marker at tick (M10, M11) on the selected track's
     // voice at a fixed VOL 100 (the song's master volume still applied:
     // never the track's VOL automation, so a chord in a fade is heard; below
-    // 127 for mixer headroom) and the track's PAN there, for about
+    // 127 for mixer headroom) and centred (never the track's PAN), for about
     // a beat (0.4-1.2 s) through
     // auditionNoteTimed, cutting a chord audition still sounding (only its
     // notes not yet run out get an early release). A voice
