@@ -160,7 +160,7 @@ major `bVI` is Bb, not A#, and `#IV` is G#. The ` · ` part is only shown, never
 saved in the marker. Hover over a chord marker to see its notes and numeral.
 
 Clicking a chord marker also plays the chord, for about a beat, on the selected
-track's instrument, at full track volume so you hear it even where the track is
+track's instrument, at a fixed volume so you hear it even where the track is
 faded out or silent (it still follows the track's panning and the song's master
 volume). Square, wave and noise instruments can only play one note at a
 time, so they play it as a quick arpeggio. Other instruments play the notes

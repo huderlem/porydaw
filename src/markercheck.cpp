@@ -169,7 +169,7 @@
 // key edits, their undo and redo re-resolve the bands and currentChord
 // (announced once per change, also for a rename of the current marker);
 // tooltips; a band click places the cursor and plays the voicing for a beat
-// at VOL 127 whatever the track's VOL automation there (a VOL 0 point at
+// at VOL 100 whatever the track's VOL automation there (a VOL 0 point at
 // the marker included) and the track's PAN, the next click releases it
 // first; nothing for
 // N.C., plain labels, unresolved numerals, the preference off or a latched
@@ -238,6 +238,9 @@ Q_GUI_EXPORT void qt_handleKeyEvent(QWindow *window, QEvent::Type t, int k,
 
 using songview::kGutterW;
 using songview::MarkerBand;
+
+// SongView's fixed chord audition VOL (kChordAuditionVolume in songview.cpp).
+constexpr int kChordAuditionVolume = 100;
 
 namespace {
 
@@ -3775,7 +3778,7 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
         bool ok = rec.keys() == std::vector<int>{57, 60, 64, 67} && rec.keys(true).empty();
         for (const Emitted &e : rec.list)
             ok = ok && e.track == track && e.velocity == 100 && e.samples == samples &&
-                 e.volume == kM4aMaxVolume && e.pan == view.auditionPan(track, am);
+                 e.volume == kChordAuditionVolume && e.pan == view.auditionPan(track, am);
         check(ok && samples >= 19200 && samples <= 57600,
               "chords: a click on Am7 did not play A C E G for about a beat");
         // The level is fixed: the track's VOL automation at the marker (a
@@ -3791,7 +3794,7 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
             bool fixed = rec.keys() == std::vector<int>{57, 60, 64, 67};
             for (const Emitted &e : rec.list) {
                 if (e.velocity > 0)
-                    fixed = fixed && e.volume == kM4aMaxVolume && e.pan == 36;
+                    fixed = fixed && e.volume == kChordAuditionVolume && e.pan == 36;
             }
             check(fixed, "chords: the chord audition followed the track's VOL automation, or "
                          "dropped its PAN");

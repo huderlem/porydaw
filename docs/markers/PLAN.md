@@ -34,7 +34,7 @@ M1–M19 CONFIRMED by the user 2026-12-18 ("drive to completion").
 | M7 | Where am I | The band holding the playhead (while playing) or the edit cursor (while stopped) is highlighted. |
 | M8 | Whole-song edits | Markers ripple with whole-song insert-space, delete-time and cut/paste exactly as loop markers and tempo events do. Track-scoped edits never move them. |
 | M9 | Chord detection | A marker is a **chord marker** when its whole label parses as a chord symbol (§3). No flag is stored: the label is the data, so chord markers survive other DAWs and hand edits. Chord bands get a distinct tint and a small note glyph. Known cost: a section named `A` or `B` reads as a chord; name it `A section` or `Part A` to avoid that. |
-| M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at a fixed VOL 127 (the level of a track with no VOL event; the song's master volume still applies, never the track's VOL automation) and the track's PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
+| M10 | Chord audition | Clicking a chord band also plays the chord for a fixed length (about one beat at the song tempo, clamped 0.4–1.2 s) on the **selected track's voice**, at a fixed VOL 100 (the song's master volume still applies, never the track's VOL automation; below a fresh track's 127 for mixer headroom) and the track's PAN, through the live engine. On a voice that can sound only one note at a time (CGB square/wave/noise) the chord plays as a fast upward arpeggio instead. Setting: Settings → Audio → "Play chord markers on click" (default on). |
 | M11 | Voicing | Root in MIDI 48–59, remaining chord tones stacked upward in close position (each pitch class once), slash-bass note one octave below the root octave. No voice-leading between chords. At most the engine's PCM channel count on a DirectSound voice (1–6; a CGB arpeggio up to 6): over that, tones go in order — one the slash bass doubles, the perfect 5th, natural 11th, natural 9th, the root under a slash bass, natural 13th, altered tensions, 6th/7th, altered 5th, 3rd/sus, root — the bass last of all. |
 | M12 | Chord-tone guide | While a chord region is current (M7), the roll's key column marks that chord's pitch classes (a dot per key, root emphasized). View → Chord Guide toggles it (default on). The grid rows are not tinted in the first cut. |
 | M13 | Name from selection | "Add marker from selection" (roll context menu + command `markers.addFromSelection`): places a marker at the selection's start with the label prefilled from the selected notes' pitch classes (lowest note decides root/slash bass). Falls back to an empty label when nothing matches. |
@@ -258,9 +258,12 @@ measures against the clock grid. "Set key here…" keeps the plain snapped
 line (a pill never turns it into Change key). The pill's menu adds the marker entries. Shift+M and
 Add marker from selection needed no change. (3) The chord audition followed
 the track's VOL automation at the marker, so a chord in a fade was silent;
-it now plays at raw VOL 127 (`kM4aMaxVolume`, what mid2agb primes a track
-with before any VOL event), master volume applied by the engine as for
-every audition; the mono (CGB) test resolves at that level too.
+it now plays at a fixed raw VOL 100 (`kChordAuditionVolume`), master volume
+applied by the engine as for every audition; the mono (CGB) test resolves at
+that level too. First built at 127 (what mid2agb primes a track with), which
+the user heard crackle on some tracks: the classic m4a mixer sums channels
+into 8-bit lanes that wrap instead of clipping, so a loud five-note chord
+overflowed; 100 leaves about 2 dB more headroom.
 
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,

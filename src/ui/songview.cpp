@@ -11109,9 +11109,10 @@ namespace {
 // docs/markers/PLAN.md M10.
 constexpr int kChordAuditionVelocity = 100;
 // The raw VOL a chord audition plays at, whatever the track's VOL automation
-// says at the marker: the level a track that never sets a volume plays at
-// (mid2agb primes every track with VOL 127, see trackRawVolumeAt).
-constexpr int kChordAuditionVolume = kM4aMaxVolume;
+// says at the marker. Below a fresh track's 127 (mid2agb's priming, see
+// trackRawVolumeAt): the m4a mixer sums channels into 8-bit lanes that wrap
+// rather than clip, and up to five notes of a loud chord at 127 crackled.
+constexpr int kChordAuditionVolume = 100;
 constexpr double kChordAuditionMinSeconds = 0.4;
 constexpr double kChordAuditionMaxSeconds = 1.2;
 constexpr int kChordArpStepMs = 80; // a mono voice's arpeggio, per note

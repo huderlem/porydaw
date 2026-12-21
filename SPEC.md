@@ -727,9 +727,10 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   the slash bass doubles, the perfect 5th, a natural 11th, a natural 9th, the root
   under a slash bass, a natural 13th, altered tensions, the 6th/7th, an altered 5th
   (or a power chord's 5th), the 3rd/sus tone, the root; the bass never
-  (`chord::voicing(chord, maxNotes)`); on the selected track at a fixed raw VOL 127
-  (`kM4aMaxVolume`, a track's level before any VOL event; the engine applies the
-  song's master volume as for every audition, the track's VOL automation never) and
+  (`chord::voicing(chord, maxNotes)`); on the selected track at a fixed raw VOL 100
+  (`kChordAuditionVolume`, below a fresh track's 127 for mixer headroom; the engine
+  applies the song's master volume as for every audition, the track's VOL
+  automation never) and
   its PAN at the marker, for a
   beat at the tempo there (0.4–1.2 s) through the live engine's timed previews. A
   CGB voice (any chord key resolving to square/wave/noise) gets an upward arpeggio,
