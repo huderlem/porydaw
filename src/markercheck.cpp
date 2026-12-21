@@ -28,10 +28,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "core/chord.h"
 #include "core/miditimeline.h"
@@ -254,6 +258,14 @@ bool check(bool ok, const char *what)
         g_failures++;
     }
     return ok;
+}
+
+// A timeline surface by object name. TimelineSurface has no Q_OBJECT, so
+// findChild cannot take it as the type (Qt 6.5+ static-asserts): find the
+// widget, then cast.
+songview::TimelineSurface *surfaceNamed(QWidget &view, const QString &name)
+{
+    return dynamic_cast<songview::TimelineSurface *>(view.findChild<QWidget *>(name));
 }
 
 SmfEvent textMeta(uint64_t tick, uint8_t type, const QByteArray &text)
@@ -1389,7 +1401,7 @@ void checkStrip(const SongInfo &info, uint64_t bar)
     QCoreApplication::processEvents();
     (void)view.grab();
 
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     QWidget *ruler = view.findChild<QWidget *>(QStringLiteral("timeRuler"));
     if (!check(strip && ruler, "the marker strip or the ruler is missing"))
         return;
@@ -1927,7 +1939,7 @@ void checkNavigation(const SongInfo &info, uint64_t bar)
     QCoreApplication::processEvents();
     (void)view.grab();
 
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     if (!check(strip != nullptr, "navigation: the marker strip is missing"))
         return;
     QWidget &roll = view.timelineSurfaces().roll.widget;
@@ -2485,7 +2497,7 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
     QCoreApplication::processEvents();
     (void)view.grab();
 
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     if (!check(strip != nullptr, "chips: the marker strip is missing"))
         return;
     QUndoStack *undo = doc.undoStack();
@@ -3034,7 +3046,7 @@ void checkUsability(const SongInfo &info, uint64_t bar)
     QCoreApplication::processEvents();
     (void)view.grab();
 
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     if (!check(strip != nullptr, "usability: the marker strip is missing"))
         return;
     QUndoStack *undo = doc.undoStack();
@@ -3596,7 +3608,7 @@ void checkChordStrip(const SongInfo &info, uint64_t bar)
     view.activateWindow();
     QCoreApplication::processEvents();
     (void)view.grab();
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     if (!check(strip != nullptr, "chords: the marker strip is missing"))
         return;
     QUndoStack *undo = doc.undoStack();
@@ -3962,7 +3974,7 @@ void checkChordGuide(const SongInfo &info, uint64_t bar)
     view.show();
     view.activateWindow();
     QCoreApplication::processEvents();
-    auto *roll = view.findChild<songview::TimelineSurface *>(QStringLiteral("pianoRoll"));
+    auto *roll = surfaceNamed(view, QStringLiteral("pianoRoll"));
     if (!check(roll != nullptr, "guide: the piano roll is missing"))
         return;
     QUndoStack *undo = doc.undoStack();
@@ -4326,7 +4338,7 @@ void checkFromSelection(const SongInfo &info, uint64_t bar)
     view.activateWindow();
     QCoreApplication::processEvents();
     (void)view.grab();
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     auto *roll = view.findChild<QWidget *>(QStringLiteral("pianoRoll"));
     if (!check(strip && roll, "from selection: the strip or the roll is missing"))
         return;
@@ -4679,7 +4691,7 @@ void checkLimitAndStaleEditor(const SongInfo &info)
     view.show();
     view.activateWindow();
     QCoreApplication::processEvents();
-    auto *strip = view.findChild<songview::TimelineSurface *>(QStringLiteral("markerStrip"));
+    auto *strip = surfaceNamed(view, QStringLiteral("markerStrip"));
     if (!check(strip != nullptr, "limit edges: no marker strip"))
         return;
     const auto editor = [&] {
