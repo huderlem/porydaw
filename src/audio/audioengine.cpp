@@ -358,6 +358,7 @@ void AudioEngine::loadSong(const MidiTimeline *timeline, LoadedVoiceGroup *voice
     m_clickQueueCount = 0;
     m_transport.store(static_cast<int>(Transport::Stopped));
     m_appliedTransport = static_cast<int>(Transport::Stopped);
+    markTransportApplied(); // no callback runs: nothing is pending
     resetCountIn();
     m_captureBegun = 0;
     m_heldEnd = 0;
@@ -539,6 +540,15 @@ void AudioEngine::applyPendingSeek()
 {
     const uint64_t samplePos = m_pendingSeek.load(std::memory_order_acquire);
     if (samplePos == kNoPendingSeek)
+        return;
+    // A Stop or Pause stored after this callback applied the transport, and
+    // before this seek (stopPlayback's return to the edit cursor): applied
+    // here, under the Playing this callback still renders, a Stop's rewind
+    // next callback would land on top of it, and a Pause would hold a block
+    // past it. Left for the next callback, which applies the transport
+    // first. (The acquire above makes that store visible to this load.)
+    const int requested = m_transport.load();
+    if (requested != m_appliedTransport && requested != static_cast<int>(Transport::Playing))
         return;
     // The playhead moves before the seek is cleared, so
     // targetPlayheadSamples() never sees the pre-seek position in between
@@ -764,6 +774,7 @@ void AudioEngine::unloadSong()
     m_clickQueueCount = 0;
     m_transport.store(static_cast<int>(Transport::Stopped));
     m_appliedTransport = static_cast<int>(Transport::Stopped);
+    markTransportApplied(); // no callback runs: nothing is pending
     resetCountIn();
     m_captureBegun = 0;
     m_heldEnd = 0;
@@ -777,10 +788,20 @@ void AudioEngine::unloadSong()
         ma_device_start(m_device);
 }
 
+// The cold paths' answer to transportPending: the device is stopped, so the
+// transport they set is applied as they set it.
+void AudioEngine::markTransportApplied()
+{
+    m_seenTransportSeq = m_transportSeq.load();
+    m_appliedTransportSeq.store(m_seenTransportSeq, std::memory_order_release);
+}
+
 void AudioEngine::play()
 {
-    if (songLoaded())
+    if (songLoaded()) {
         m_transport.store(static_cast<int>(Transport::Playing));
+        m_transportSeq.fetch_add(1);
+    }
 }
 
 void AudioEngine::playWithCountIn(uint64_t startSample, const ClickGrid::CountIn &countIn)
@@ -799,12 +820,15 @@ void AudioEngine::playWithCountIn(uint64_t startSample, const ClickGrid::CountIn
         m_countInState.store(m_countInGen | kCountInRequested, std::memory_order_release);
     }
     m_transport.store(static_cast<int>(Transport::Playing));
+    m_transportSeq.fetch_add(1);
 }
 
 void AudioEngine::pause()
 {
-    if (transport() == Transport::Playing)
+    if (transport() == Transport::Playing) {
         m_transport.store(static_cast<int>(Transport::Paused));
+        m_transportSeq.fetch_add(1);
+    }
     // After the transport: a callback that sees the count-in gone sees why.
     m_countInState.store(m_countInGen | kCountInIdle, std::memory_order_release);
 }
@@ -815,6 +839,7 @@ void AudioEngine::stop()
     // see Stopped, no stale seek may survive to move the rewound playhead.
     m_pendingSeek.store(kNoPendingSeek, std::memory_order_release);
     m_transport.store(static_cast<int>(Transport::Stopped));
+    m_transportSeq.fetch_add(1);
     m_countInState.store(m_countInGen | kCountInIdle, std::memory_order_release);
 }
 
@@ -882,6 +907,9 @@ uint32_t AudioEngine::effectiveMuteMask() const
 
 void AudioEngine::applyTransportTransition()
 {
+    // The sequence before the transport (see m_transportSeq): published at
+    // the callback's end, it never claims a request this callback missed.
+    m_seenTransportSeq = m_transportSeq.load();
     const int t = m_transport.load();
     if (t == m_appliedTransport)
         return;
@@ -1880,6 +1908,7 @@ void AudioEngine::holdDeviceForTest(bool hold)
         m_deviceStarted = false;
         drainPendingTimeline(true); // the harness reads the engine as the UI left it
     } else {
+        m_midCallbackForTest = nullptr; // never on the real audio thread
         m_deviceStarted = ma_device_start(m_device) == MA_SUCCESS;
     }
 }
@@ -1890,6 +1919,7 @@ void AudioEngine::pumpForTest(uint32_t frames, std::vector<float> *captured, uin
         return;
     chunk = std::max<uint32_t>(chunk, 1);
     std::vector<float> out(size_t(chunk) * 2);
+    const bool wasPumping = std::exchange(m_pumpingForTest, true); // a callback is in flight
     while (frames > 0) {
         const uint32_t n = std::min(frames, chunk);
         process(out.data(), n);
@@ -1897,6 +1927,7 @@ void AudioEngine::pumpForTest(uint32_t frames, std::vector<float> *captured, uin
             captured->insert(captured->end(), out.begin(), out.begin() + n * 2);
         frames -= n;
     }
+    m_pumpingForTest = wasPumping;
 }
 
 void AudioEngine::applyPreviewVoice()
@@ -1947,6 +1978,8 @@ void AudioEngine::process(float *interleavedOut, uint32_t frameCount)
     m_callbackNs = midiClockNs();
     m_callbackFrames = frameCount;
     applyTransportTransition();
+    if (m_midCallbackForTest)
+        std::exchange(m_midCallbackForTest, nullptr)(); // harness only (device held)
     applyPendingTimeline();
     applyPendingSeek();
     applyCountInRequest();
@@ -2029,6 +2062,7 @@ void AudioEngine::process(float *interleavedOut, uint32_t frameCount)
             if (!(looping && tl->hasLoop()) && end != UINT64_MAX &&
                 m_player.position() > end + uint64_t(kTailSeconds * m_sampleRate)) {
                 m_transport.store(static_cast<int>(Transport::Stopped));
+                m_transportSeq.fetch_add(1); // the UI waits for this playhead too
                 applyTransportTransition();
             }
         } else {
@@ -2097,6 +2131,9 @@ void AudioEngine::process(float *interleavedOut, uint32_t frameCount)
     if (capturing())
         publishCaptureClock();
     m_playhead.store(m_player.position());
+    // After the playhead: a UI that sees its request applied reads this
+    // callback's playhead or a later one (transportPending).
+    m_appliedTransportSeq.store(m_seenTransportSeq, std::memory_order_release);
 
     int pcm = 0;
     for (int i = 0; i < engine->maxPcmChannels; i++) {

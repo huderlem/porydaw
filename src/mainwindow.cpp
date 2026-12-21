@@ -123,6 +123,10 @@ namespace {
 constexpr int kVoiceEditCommandId = 0x7661; // 'va': voice-edit merge id
 constexpr int kIdleUiIntervalMs = 500;
 constexpr int kPlaybackUiIntervalMs = 100;
+// The longest the playhead timer waits for the engine to apply a Pause or
+// Stop: one callback (two at most) even at the largest audio period. Past it
+// the device has stalled and the playhead is as final as it will get.
+constexpr qint64 kTransportSettleTimeoutMs = 1000;
 
 const QString kLastOpenSongsKey = QStringLiteral("lastOpenSongs");
 const QString kLastSongLabelKey = QStringLiteral("lastSongLabel");
@@ -6372,6 +6376,22 @@ void MainWindow::synchronizePlayhead()
     if (m_uiTimer->interval() != uiInterval)
         m_uiTimer->setInterval(uiInterval);
 
+    // After a Pause or Stop, a callback already rendering when it landed
+    // still plays its block and moves the playhead after the read below:
+    // keep syncing until the engine has applied it (or has stalled), or the
+    // playhead stays a block behind the engine until the next play or seek.
+    bool settling = songLoaded && !playing && m_audio.transportPending();
+    if (settling && !m_transportSettleClock.isValid())
+        m_transportSettleClock.start();
+    else if (settling && m_transportSettleClock.hasExpired(kTransportSettleTimeoutMs)) {
+        qWarning("playhead: the audio device did not apply a Pause or Stop within %lld ms "
+                 "(stalled?); showing the playhead as it stands",
+                 static_cast<long long>(kTransportSettleTimeoutMs));
+        settling = false;
+    }
+    if (!settling)
+        m_transportSettleClock.invalidate();
+
     if (!songLoaded) {
         // This also runs synchronously from activateSession(nullptr).
         m_playheadTimer->stop();
@@ -6406,7 +6426,7 @@ void MainWindow::synchronizePlayhead()
 #ifdef PORYDAW_SCRIPTING
     m_scriptHost->tick();
 #endif
-    if (playing) {
+    if (playing || settling) {
         if (!m_playheadTimer->isActive())
             m_playheadTimer->start();
     } else {
@@ -7681,6 +7701,88 @@ bool MainWindow::runSelfTest(const QString &projectRoot, const QString &songLabe
                          double(afterSpace) / m_audio.sampleRate());
         }
         m_audio.setLoopEnabled(true);
+    }
+    // Pause and Stop landing while an audio callback is mid-flight, staged
+    // with the device held: the hook runs inside a pumped callback that has
+    // already read the transport as Playing, so the block still renders and
+    // moves the playhead after the UI read it. The playhead timer must keep
+    // syncing until the engine applies the Pause (the view ends where the
+    // engine is), and Stop's return to the edit cursor must survive the
+    // callback (not be rewound to 0 by the Stop applied after it).
+    if (ok) {
+        const MidiTimeline *tl = m_audio.timeline();
+        // Off 0, or "rewound to 0" would pass as "returned to the cursor".
+        const uint64_t cursorTick = std::min<uint64_t>(
+            uint64_t(std::max<uint32_t>(tl->ticksPerBeat, 1)) * 8, tl->lengthTicks / 2);
+        const uint64_t cursorSample = tl->sampleForTick(cursorTick);
+        constexpr uint32_t kBlock = 2048; // a few ticks: well past the tolerance
+        const auto runEvents = [&] {
+            QTimer::singleShot(100, &loop, &QEventLoop::quit);
+            loop.exec();
+        };
+        m_audio.setLoopEnabled(false); // no wrap inside the blocks
+        m_audio.holdDeviceForTest(true);
+        tab->view->setEditCursorTick(cursorTick);
+        stopPlayback();
+        m_audio.pumpForTest(512);
+        startPlayback();
+        m_audio.pumpForTest(8192);
+        const uint64_t beforePause = m_audio.playheadSamples();
+        m_audio.setMidCallbackForTest([this] { pausePlayback(); });
+        m_audio.pumpForTest(kBlock, nullptr, kBlock);
+        const uint64_t pausedSample = m_audio.playheadSamples();
+        const double pausedTick = tl->tickForSample(pausedSample);
+        const double stagedViewTick = tab->view->playheadTick();
+        // The engine's own account, unmasked by the pump ending: the callback
+        // the Pause landed in did not apply it; the next one does, and the
+        // playhead it publishes is the one the in-flight callback left.
+        const bool pendingAfterHook = !m_audio.transportAppliedForTest();
+        runEvents();
+        const double pausedViewTick = tab->view->playheadTick();
+        m_audio.pumpForTest(512);
+        const bool appliedAfterNext =
+            m_audio.transportAppliedForTest() && m_audio.playheadSamples() == pausedSample;
+        const bool pauseOk =
+            m_audio.transport() == Transport::Paused && pausedSample == beforePause + kBlock &&
+            pendingAfterHook && appliedAfterNext && stagedViewTick < pausedTick - 0.25 &&
+            std::abs(pausedViewTick - pausedTick) <= 0.25 && !m_playheadTimer->isActive();
+        if (pauseOk)
+            qInfo("selftest: mid-callback pause reconciled OK (view %.3f ticks, engine %.3f)",
+                  pausedViewTick, pausedTick);
+        else
+            qWarning("selftest: mid-callback pause FAILED (transport %d, engine %llu samples "
+                     "from %llu, view %.3f ticks staged, %.3f after, engine %.3f ticks, "
+                     "playhead timer %s, pending after the hooked callback %d, applied "
+                     "after the next %d)",
+                     int(m_audio.transport()), static_cast<unsigned long long>(pausedSample),
+                     static_cast<unsigned long long>(beforePause), stagedViewTick, pausedViewTick,
+                     pausedTick, m_playheadTimer->isActive() ? "running" : "stopped",
+                     int(pendingAfterHook), int(appliedAfterNext));
+
+        startPlayback(); // resumes from the pause
+        m_audio.pumpForTest(4096);
+        m_audio.setMidCallbackForTest([this] { stopPlayback(); });
+        m_audio.pumpForTest(kBlock, nullptr, kBlock); // the callback Stop lands in
+        m_audio.pumpForTest(512);                     // applies the Stop, then the seek
+        runEvents();
+        const uint64_t stoppedSample = m_audio.playheadSamples();
+        const double stoppedViewTick = tab->view->playheadTick();
+        const bool stopOk = m_audio.transport() == Transport::Stopped && cursorSample != 0 &&
+                            stoppedSample == cursorSample &&
+                            std::abs(stoppedViewTick - double(cursorTick)) <= 0.25 &&
+                            !m_playheadTimer->isActive();
+        if (stopOk)
+            qInfo("selftest: mid-callback stop returned to the edit cursor OK");
+        else
+            qWarning("selftest: mid-callback stop FAILED (cursor %llu ticks = %llu samples, "
+                     "engine %llu samples, view %.3f ticks, playhead timer %s)",
+                     static_cast<unsigned long long>(cursorTick),
+                     static_cast<unsigned long long>(cursorSample),
+                     static_cast<unsigned long long>(stoppedSample), stoppedViewTick,
+                     m_playheadTimer->isActive() ? "running" : "stopped");
+        m_audio.holdDeviceForTest(false);
+        m_audio.setLoopEnabled(true);
+        ok = pauseOk && stopOk;
     }
     // M2 polish: sidecar view-state round trip (SPEC §4.4). Save the live
     // view, mutate it, then confirm applying the loaded state restores it —

@@ -982,6 +982,9 @@ class MainWindow : public QMainWindow
     bool m_cpuPeakArmed = false;
     QTimer *m_uiTimer = nullptr;
     QTimer *m_playheadTimer = nullptr;
+    // Running while the playhead timer outlives a Pause or Stop to wait for
+    // the engine to apply it (synchronizePlayhead); bounds that wait.
+    QElapsedTimer m_transportSettleClock;
     QTimer *m_engineApplyTimer = nullptr; // coalesces Settings → engine restarts
     QTimer *m_deviceApplyTimer = nullptr; // coalesces Settings → device reopens
     // Last values applied to the status widgets (uiTick runs at 2 Hz idle,

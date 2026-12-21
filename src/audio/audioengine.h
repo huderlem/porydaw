@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -401,6 +402,14 @@ class AudioEngine
     // With `out`, the rendered interleaved frames are appended to it.
     // `chunk` is the frames per callback.
     void pumpForTest(uint32_t frames, std::vector<float> *out = nullptr, uint32_t chunk = 512);
+    // With the device held: the next pumped callback calls `hook` once, after
+    // it has read the transport and before it renders — a UI action made
+    // there lands as it would while a real callback is mid-flight.
+    void setMidCallbackForTest(std::function<void()> hook)
+    {
+        if (m_deviceHeldForTest)
+            m_midCallbackForTest = std::move(hook);
+    }
     // With the device held: metronome clicks queued so far, ever.
     uint64_t clicksQueuedForTest() const { return m_clicksQueued; }
     // Harness only: the main engine's state, read with the device held.
@@ -410,6 +419,13 @@ class AudioEngine
     // With the device held: the recording latch as the callback left it.
     LaneLatch liveLatchForTest() const { return m_liveLatch; }
     bool deviceStartedForTest() const { return m_deviceStarted; }
+    // transportPending's sequence test alone (no device or pump gate): the
+    // last transport request has been applied by a callback that has also
+    // published its playhead.
+    bool transportAppliedForTest() const
+    {
+        return m_appliedTransportSeq.load(std::memory_order_acquire) >= m_transportSeq.load();
+    }
     uint32_t coldSwapsForTest() const { return m_coldSwaps; }
     // Retired timelines not yet freed, after reaping what the callback let
     // go (the app reaps on its next edit).
@@ -489,6 +505,18 @@ class AudioEngine
     void pause();
     void stop();
     Transport transport() const { return static_cast<Transport>(m_transport.load()); }
+    // UI thread: a transport change the audio thread has not applied yet. A
+    // callback already rendering when pause() or stop() lands read Playing
+    // at its start and publishes the playhead it advanced as it ends, after
+    // the UI may have read it: until this turns false the playhead is not
+    // final. Once false, playheadSamples() reads at least that callback's.
+    // Always false when no callback can be running (no device, a cold op's
+    // stop, or a harness's parked device outside pumpForTest).
+    bool transportPending() const
+    {
+        return (m_deviceStarted || m_pumpingForTest) &&
+               m_appliedTransportSeq.load(std::memory_order_acquire) < m_transportSeq.load();
+    }
     void setLoopEnabled(bool enabled) { m_loopEnabled.store(enabled); }
     bool loopEnabled() const { return m_loopEnabled.load(); }
     void setMuteMask(uint32_t mask) { m_muteMask.store(mask); }
@@ -625,6 +653,7 @@ class AudioEngine
     void process(float *interleavedOut, uint32_t frameCount);
     void applyPendingSeek();
     void applyTransportTransition();
+    void markTransportApplied();
     // The timeline swap (updateTimeline): the callback's side applies the
     // latest published timeline; the UI side runs the same on a stopped
     // device (apply = false just drops what's pending — the caller replaces
@@ -803,6 +832,10 @@ class AudioEngine
 
     // Hot control state (UI writes, audio thread reads)
     std::atomic<int> m_transport{static_cast<int>(Transport::Stopped)};
+    // Bumped after every transport request is stored (and by the callback's
+    // own auto-stop). The callback reads it before the transport, so a
+    // callback that saw a bump also saw the transport it published.
+    std::atomic<uint64_t> m_transportSeq{0};
     std::atomic<bool> m_loopEnabled{true};
     std::atomic<uint32_t> m_muteMask{0};
     std::atomic<uint32_t> m_soloMask{0};
@@ -970,10 +1003,15 @@ class AudioEngine
     std::atomic<uint64_t> m_punchIn{0};
     std::atomic<uint64_t> m_punchOut{0};
     std::atomic<bool> m_punchEnding{false};
-    bool m_deviceHeldForTest = false; // UI thread only
+    bool m_deviceHeldForTest = false;           // UI thread only
+    bool m_pumpingForTest = false;              // UI thread only: inside pumpForTest
+    std::function<void()> m_midCallbackForTest; // set only with the device held
 
     // Telemetry (audio thread writes, UI reads)
     std::atomic<uint64_t> m_playhead{0};
+    // The m_transportSeq the last callback applied, stored (release) after
+    // its playhead: see transportPending.
+    std::atomic<uint64_t> m_appliedTransportSeq{0};
     std::atomic<int> m_activePcm{0};
     std::atomic<int> m_activeLivePcm{0};
     std::atomic<int> m_activeCgb{0};
@@ -983,6 +1021,7 @@ class AudioEngine
 
     // Audio-thread-only sequencer state
     int m_appliedTransport = static_cast<int>(Transport::Stopped);
+    uint64_t m_seenTransportSeq = 0; // the m_transportSeq m_appliedTransport answers
     uint32_t m_appliedMute = 0;
     uint64_t m_appliedPreview = 0;
     int m_previewTrack = -1; // sounding preview note, -1 when none
