@@ -7,19 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ## Added
-- Added markers for labelling parts of a song, like "Verse" or "Am7". They're shown in a new row under the timeline ruler.
+- Added markers for labeling segments of a song, like "Chorus" or "Am7". They're displayed in a new row under the timeline ruler.
    - Double-click the row to add a marker (or press `Shift+M` to add one at the edit cursor). Double-click a marker's name to rename it, drag its edge to move it, and right-click it for more options.
-   - Markers are saved in the `.mid` file as standard MIDI markers, so markers from other music programs show up too.
-   - Click a marker to jump the edit cursor to it. The marker you're in is underlined, during playback too.
-   - `Ctrl`+double-click a marker to select its whole region.
-   - Step between markers with *Go to Previous Marker* and *Go to Next Marker*. They have no keys by default; set them in `Settings -> Keyboard Shortcuts`.
-   - Hide the row with `View -> Markers`.
-   - Set the song's key by right-clicking the row (or in Song Settings). Key changes partway through the song show as small tags in the row ("Am"), and the left end of the row shows the key you're in (click it to change the key). A marker can share a spot with a key change. Keys are saved in the `.mid` file as standard MIDI key signatures.
-   - Markers named after a chord, like "Am7" or "C/E", are chord markers. They're tinted, show their Roman numeral when the song has a key ("Am7 · i7"), and clicking one plays the chord on the selected track at a fixed volume and centred, even where the track is faded out or panned (turn this off in `Settings -> Audio`).
+   - Toggle the markers' visibility with `View -> Markers`.
+   - Set the song's key by right-clicking the row (or in Song Settings). Keys can be changed in the middle of the song, too.
+   - Markers named after a chord, like "Am7" or "C/E", are specially handled as "chord markers". They're tinted, show their Roman numeral when the song has a key ("Am7 · i7"), and clicking one plays the chord out loud.
    - Name a marker with a Roman numeral, like "IV" or "V7", and it shows the chord it stands for in the song's key ("IV · F").
-   - While you're in a chord marker's region, the piano keys at the left of the roll mark the chord's notes, with the root circled. When the song has a key, the other notes of its scale get a fainter dot. Turn this off with `View -> Chord Guide`.
-   - Select some notes and right-click them for *Add marker from selection…*: it adds a marker where the first note starts, already named after the chord the notes make ("Am", "C/E"). Press Enter to keep the name or type your own. It's also a command you can give a key in `Settings -> Keyboard Shortcuts`.
-   - Plugins can read and edit markers and keys, and read chord names, through `porydaw.song.markers()`, `porydaw.song.keys()`, the new `porydaw.edit` marker and key functions, and `porydaw.music`. The new *Chord Stamp* example plugin writes the song's chord markers into a track as chords.
 
 ## [1.4.0] - 2026-10-31
 
