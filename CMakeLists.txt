@@ -21,9 +21,22 @@ endif()
 # bugs abort with a stack trace instead of corrupting silently. GCC/Clang
 # only. Use a separate build dir, e.g.:
 #   cmake -B build-asan -DPORYDAW_ASAN=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+#
+# For every build type but Debug, the C++ compiles at -O1 and everything at
+# -g1 (these come after CMAKE_<LANG>_FLAGS_<CONFIG> on the command line, so
+# they win). A Debug ASAN build keeps -O0 -g, for debugging with locals. At -O2 -g, GCC's variable tracking chokes on the multi-thousand-line
+# harness functions ("variable tracking size limit exceeded", then a retry):
+# one harness file took 46 s instead of 11 s and a cold build 114 s instead
+# of 44 s. ASAN instruments the same accesses at any -O level, and -g1 keeps
+# the function names and line numbers its stack traces need; only local-
+# variable inspection in a debugger is lost. The C sources (poryaaaa,
+# miniaudio, stb_vorbis, miniz) keep the build type's -O level: they compile
+# quickly at any level and are the hot audio/decode paths.
 option(PORYDAW_ASAN "Build with AddressSanitizer" OFF)
 if(PORYDAW_ASAN)
-    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer
+        $<$<NOT:$<CONFIG:Debug>>:-g1>
+        $<$<AND:$<NOT:$<CONFIG:Debug>>,$<COMPILE_LANGUAGE:CXX,OBJCXX>>:-O1>)
     add_link_options(-fsanitize=address)
 endif()
 
