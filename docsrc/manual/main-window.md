@@ -46,6 +46,9 @@ The **Markers** row under the timeline ruler labels parts of the song: "Intro",
 the next marker (the last one runs to the end of the song), so you can always see
 which part of the song you're looking at.
 
+The row is hidden until you turn it on with `View -> Markers`. `Shift+M` and
+*Add marker from selection...* turn it on for you.
+
 - **Add a marker:** double-click an empty spot in the row, type a name and press
   `Enter` (`Escape` cancels). It lands on the nearest grid line. `Shift+M` adds one
   at the edit cursor.
@@ -78,7 +81,7 @@ change how the song sounds in-game. A few names are reserved because the song bu
 reads them as loop markers: `[`, `]`, `][` and `:`.
 
 When you insert or remove time across the whole song, the markers move with
-everything else. Hide the row with `View -> Markers`.
+everything else. Hide the row again with `View -> Markers`.
 
 ### Song key
 

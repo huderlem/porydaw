@@ -1557,11 +1557,11 @@ void MainWindow::buildUi()
     });
 
     // The marker strip under the ruler (docs/markers/PLAN.md M4): app-wide,
-    // persisted, shown by default.
+    // persisted, hidden by default.
     m_markersAction = viewMenu->addAction(tr("&Markers"));
     m_markersAction->setCheckable(true);
     m_markersAction->setObjectName(QStringLiteral("viewMarkersAction"));
-    m_markersAction->setChecked(QSettings().value(kMarkersKey, true).toBool());
+    m_markersAction->setChecked(QSettings().value(kMarkersKey, false).toBool());
     connect(m_markersAction, &QAction::toggled, this, [this](bool on) {
         QSettings().setValue(kMarkersKey, on);
         for (const auto &session : m_sessions)

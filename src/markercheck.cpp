@@ -5300,8 +5300,8 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
                   QStringLiteral("view.chord_guide") &&
               keymap::Registry::instance().bindings(QStringLiteral("view.chord_guide")).isEmpty(),
           "view.chord_guide is not a command, or is bound by default");
-    check(m_markersAction && m_markersAction->isCheckable() && m_markersAction->isChecked(),
-          "View → Markers is missing or not on by default");
+    check(m_markersAction && m_markersAction->isCheckable() && !m_markersAction->isChecked(),
+          "View → Markers is missing or not off by default");
     const QList<QKeySequence> bound =
         keymap::Registry::instance().bindings(QStringLiteral("markers.add_at_cursor"));
     check(bound.size() == 1 && bound.front() == QKeySequence(QStringLiteral("Shift+M")),
@@ -5319,12 +5319,44 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
     if (!check(strip != nullptr, "the window's song view has no marker strip"))
         return false;
     QCoreApplication::processEvents();
-    check(view.markersVisible() && strip->isVisible(), "the strip is not shown by default");
+    check(!view.markersVisible() && !strip->isVisible(), "the strip is not hidden by default");
+    check(!QSettings().contains(QStringLiteral("markerStrip")),
+          "opening a song wrote the markerStrip setting");
+    m_markersAction->trigger();
+    QCoreApplication::processEvents();
+    check(view.markersVisible() && strip->isVisible() &&
+              QSettings().value(QStringLiteral("markerStrip"), false).toBool(),
+          "View → Markers did not show the strip, or did not persist");
     m_markersAction->trigger();
     QCoreApplication::processEvents();
     check(!view.markersVisible() && !strip->isVisible() &&
               !QSettings().value(QStringLiteral("markerStrip"), true).toBool(),
           "View → Markers did not hide the strip, or did not persist");
+
+    // Shift+M from the roll with the strip hidden (the default) shows it
+    // through View → Markers, so the choice persists, and opens the editor.
+    {
+        QWidget &roll = view.timelineSurfaces().roll.widget;
+        const auto editor = [&] {
+            return strip->findChild<QLineEdit *>(QStringLiteral("markerEditor"));
+        };
+        const int undoBefore = m_active->doc.undoStack()->index();
+        view.setEditCursorTick(uint64_t(m_active->doc.smf().division) * 4);
+        key(&roll, Qt::Key_M, Qt::ShiftModifier, QStringLiteral("M"));
+        QCoreApplication::processEvents();
+        check(m_markersAction->isChecked() && view.markersVisible() && strip->isVisible() &&
+                  QSettings().value(QStringLiteral("markerStrip"), false).toBool(),
+              "Shift+M on a hidden strip did not check View → Markers, or did not persist");
+        check(editor() && !editor()->isHidden(), "Shift+M did not open the marker editor");
+        if (editor() && !editor()->isHidden())
+            key(editor(), Qt::Key_Escape);
+        QCoreApplication::processEvents();
+        check((!editor() || editor()->isHidden()) &&
+                  m_active->doc.undoStack()->index() == undoBefore,
+              "Escape did not close the marker editor, or it left an edit");
+        m_markersAction->trigger();
+        QCoreApplication::processEvents();
+    }
     emit view.markersVisibilityRequested(true);
     QCoreApplication::processEvents();
     check(m_markersAction->isChecked() && view.markersVisible() &&
