@@ -1098,6 +1098,78 @@ void checkDetection()
 
 } // namespace
 
+// ------------------------------------------------------------ modes
+
+// A key's mode (Lydian, Dorian, ...) changes its scale and names only:
+// numerals, numeral input, spelling and detection stay relative to the
+// major / natural-minor scale of the key's quality.
+void checkModesKeepNumerals()
+{
+    const QStringList suffixes = {"", "m", "7", "maj7", "m7", "dim", "m7b5", "+", "sus4", "9"};
+    const std::vector<std::vector<int>> sets = {{60, 64, 67}, {62, 65, 69},     {59, 62, 65},
+                                                {66, 70, 73}, {55, 59, 62, 65}, {58, 62, 65, 68}};
+    const auto names = [](const std::vector<chord::SpelledNote> &notes) {
+        QStringList out;
+        for (const chord::SpelledNote &n : notes)
+            out << n.name();
+        return out.join(QLatin1Char(' '));
+    };
+    int compared = 0;
+    for (const bool minor : {false, true}) {
+        for (const SongKey &plain : SongKey::all(minor)) {
+            for (const KeyMode mode : SongKey::modesFor(minor)) {
+                if (mode == KeyMode::Natural)
+                    continue;
+                SongKey moded = plain;
+                moded.mode = mode;
+                for (int pc = 0; pc < 12; pc++) {
+                    const QString root = chord::spell(pc, plain).name();
+                    if (!check(chord::spell(pc, moded).name() == root,
+                               QStringLiteral("pc %1 spells differently in %2 than in %3")
+                                   .arg(pc)
+                                   .arg(moded.name(), plain.name())))
+                        return;
+                    for (const QString &suffix : suffixes) {
+                        const std::optional<chord::Chord> c = chord::parseChord(root + suffix);
+                        if (!c)
+                            continue;
+                        const QString numeral = chord::numeralName(*c, plain);
+                        compared++;
+                        if (!check(chord::numeralName(*c, moded) == numeral &&
+                                       chord::parseNumeral(numeral, moded) ==
+                                           chord::parseNumeral(numeral, plain) &&
+                                       chord::parseLabel(numeral, moded) ==
+                                           chord::parseLabel(numeral, plain) &&
+                                       names(chord::toneNames(*c, moded)) ==
+                                           names(chord::toneNames(*c, plain)),
+                                   QStringLiteral("%1 reads differently in %2 than in %3")
+                                       .arg(root + suffix, moded.name(), plain.name())))
+                            return;
+                    }
+                }
+                for (const std::vector<int> &set : sets) {
+                    const std::optional<chord::Chord> a = chord::detectChord(set, moded);
+                    const std::optional<chord::Chord> b = chord::detectChord(set, plain);
+                    if (!check(a == b && (!a || chord::numeralName(*a, moded) ==
+                                                    chord::numeralName(*b, plain)),
+                               QStringLiteral("detection differs in %1").arg(moded.name())))
+                        return;
+                }
+            }
+        }
+    }
+    check(compared > 0, QStringLiteral("the mode comparison ran nothing"));
+    // F Lydian: G is II, B dim is #iv° (relative to F major), as in F major.
+    const SongKey fLydian{-1, false, KeyMode::Lydian};
+    const auto numeralOf = [&](const char *symbol) {
+        const std::optional<chord::Chord> c = chord::parseChord(QString::fromLatin1(symbol));
+        return c ? chord::numeralName(*c, fLydian) : QString();
+    };
+    check(numeralOf("G") == QStringLiteral("II") &&
+              numeralOf("Bdim") == QString::fromUtf8("#iv\u00B0"),
+          QStringLiteral("F Lydian: G is %1, Bdim is %2").arg(numeralOf("G"), numeralOf("Bdim")));
+}
+
 int runChordCheck()
 {
     checkLiteralAccepts();
@@ -1107,6 +1179,7 @@ int runChordCheck()
     checkSpelling();
     checkVoicing();
     checkDetection();
+    checkModesKeepNumerals();
     if (g_failures == 0)
         std::printf("chordcheck: OK\n");
     return g_failures ? 1 : 0;

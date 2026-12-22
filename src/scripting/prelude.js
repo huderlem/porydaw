@@ -126,8 +126,9 @@
     function isList(x) {
         return Array.isArray(x) || isSequence(x);
     }
-    // A key argument: a sharps count (+ minor), a name ("A minor"), or an
-    // object with sharps/minor (song.keys(), music.parseKey()).
+    // A key argument: a sharps count (+ minor), a name ("A minor",
+    // "F lydian"), or an object with sharps/minor and an optional mode
+    // (song.keys(), music.parseKey()).
     function keySpec(key, minor, api) {
         if (typeof key === "number") {
             if (minor !== undefined && typeof minor !== "boolean")
@@ -136,8 +137,16 @@
         }
         if (typeof key === "string") return { name: key };
         if (key !== null && typeof key === "object") {
-            if (typeof key.sharps === "number") return { sharps: key.sharps, minor: !!key.minor };
-            if (typeof key.name === "string") return { name: key.name };
+            var mode = key.mode;
+            if (mode !== undefined && mode !== null && typeof mode !== "string")
+                throw new TypeError(api + ": a key's mode must be a string (\"lydian\")");
+            var spec;
+            if (typeof key.sharps === "number") spec = { sharps: key.sharps, minor: !!key.minor };
+            else if (typeof key.name === "string") spec = { name: key.name };
+            if (spec) {
+                if (typeof mode === "string") spec.mode = mode;
+                return spec;
+            }
         }
         throw new TypeError(api + ": expected sharps (-7..7), a key name or a key object");
     }
@@ -399,8 +408,9 @@
             },
             moveMarker: function (from, to) { return edit.moveMarker(from, to); },
             deleteMarker: function (tick) { return edit.deleteMarker(tick); },
-            // setKey(tick, sharps, minor), setKey(tick, "A minor") or
-            // setKey(tick, key) with a song.keys() / music.parseKey() entry.
+            // setKey(tick, sharps, minor), setKey(tick, "A minor"),
+            // setKey(tick, "F lydian"), setKey(tick, {sharps, minor, mode})
+            // or setKey(tick, key) with a song.keys() / music.parseKey() entry.
             setKey: function (tick, key, minor) {
                 return edit.setKey(tick, keySpec(key, minor, "edit.setKey"));
             },

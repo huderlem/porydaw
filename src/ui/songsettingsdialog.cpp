@@ -1,11 +1,13 @@
 #include "songsettingsdialog.h"
 
 #include "project/songregistry.h"
+#include "ui/keypickerdialog.h"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QSpinBox>
@@ -61,7 +63,19 @@ SongSettingsDialog::SongSettingsDialog(const SongCfg &cfg, const QString &songLa
     }
     m_key->setToolTip(tr("The key at the start of the song, shown in the marker strip (a Key "
                          "Signature event in the song's .mid; the build ignores it)."));
-    form->addRow(tr("&Key:"), m_key);
+    m_keyMode = new QComboBox(this);
+    m_keyMode->setObjectName(QStringLiteral("songKeyMode"));
+    m_keyMode->setToolTip(tr("The key's mode: its scale in the key-column guide and scripts."));
+    m_keyMode->setAccessibleName(tr("Key mode")); // the row's label names only the key list
+    auto *keyRow = new QHBoxLayout;
+    keyRow->addWidget(m_key, 1);
+    keyRow->addWidget(m_keyMode);
+    form->addRow(tr("&Key:"), keyRow);
+    // A layout field gets no buddy: Alt+K must still reach the key list.
+    if (auto *label = qobject_cast<QLabel *>(form->labelForField(keyRow)))
+        label->setBuddy(m_key);
+    fillKeyModes();
+    connect(m_key, &QComboBox::currentIndexChanged, this, [this] { fillKeyModes(); });
 
     m_exactGate = new QCheckBox(tr("Exact gate time (-E)"), this);
     m_exactGate->setChecked(cfg.exactGate);
@@ -106,11 +120,31 @@ SongCfg SongSettingsDialog::cfg() const
     return cfg;
 }
 
+void SongSettingsDialog::fillKeyModes()
+{
+    const int data = m_key->currentData().toInt();
+    const int quality = data < 0 ? -1 : data >= 15 ? 1 : 0;
+    if (quality != m_keyModesFor) {
+        // Another quality (or None): its own modes, the default first.
+        m_keyMode->clear();
+        if (quality >= 0) {
+            for (const KeyMode mode : SongKey::modesFor(quality == 1))
+                m_keyMode->addItem(KeyPickerDialog::modeText(mode, quality == 1), int(mode));
+        }
+        m_keyModesFor = quality;
+    }
+    m_keyMode->setEnabled(m_keyEditable && quality >= 0);
+}
+
 void SongSettingsDialog::setSongKey(std::optional<SongKey> key, bool editable)
 {
     const int data = key ? key->sf + 7 + (key->minor ? 15 : 0) : -1;
+    m_keyEditable = editable;
     m_key->setCurrentIndex(std::max(0, m_key->findData(data)));
     m_key->setEnabled(editable);
+    fillKeyModes();
+    if (key)
+        m_keyMode->setCurrentIndex(std::max(0, m_keyMode->findData(int(key->mode))));
 }
 
 std::optional<SongKey> SongSettingsDialog::songKey() const
@@ -118,5 +152,7 @@ std::optional<SongKey> SongSettingsDialog::songKey() const
     const int data = m_key->currentData().toInt();
     if (data < 0)
         return std::nullopt;
-    return SongKey{data % 15 - 7, data >= 15};
+    const KeyMode mode =
+        m_keyMode->count() ? KeyMode(m_keyMode->currentData().toInt()) : KeyMode::Natural;
+    return SongKey{data % 15 - 7, data >= 15, mode};
 }

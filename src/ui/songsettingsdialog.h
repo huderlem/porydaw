@@ -30,17 +30,24 @@ class SongSettingsDialog : public QDialog
 
     // The Key row (docs/markers/PLAN.md M16): the song's key at tick 0 (a
     // Key Signature meta in the .mid, not a midi.cfg flag), None or one of
-    // the 30 signatures. Disabled when !editable (a locked song). The
-    // caller writes songKey() back (SongDocument::setKey / deleteKey at 0)
-    // when it differs from what it set.
+    // the 30 signatures, plus a mode list beside it holding the chosen
+    // key's quality's modes (refilled, back to the default, when the
+    // quality changes; disabled for None). Disabled when !editable (a
+    // locked song). The caller writes songKey() back (SongDocument::setKey
+    // / deleteKey at 0) when it differs from what it set.
     void setSongKey(std::optional<SongKey> key, bool editable);
     std::optional<SongKey> songKey() const;
 
   private:
+    void fillKeyModes();
+
     SongCfg m_original;
     QStringList m_voicegroupArgs;
     QComboBox *m_voicegroup;
     QComboBox *m_key;
+    QComboBox *m_keyMode;
+    int m_keyModesFor = -1; // the quality m_keyMode lists: -1 none, 0 major, 1 minor
+    bool m_keyEditable = true;
     QSpinBox *m_volume;
     QSpinBox *m_reverb;
     QSpinBox *m_priority;

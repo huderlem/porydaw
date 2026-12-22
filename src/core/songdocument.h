@@ -46,7 +46,8 @@ bool metaIsLoopCommand(const SmfEvent &ev);
 bool metaIsSongMarker(const SmfEvent &ev);
 // A song key event (docs/markers/PLAN.md M15): a Key Signature meta (0x59)
 // whose payload SongKey::fromMetaPayload reads. Malformed ones (wrong length,
-// sf outside -7..7, mi above 1) are not keys: every key edit leaves them be.
+// sf outside -7..7, mi above 1, a third mode byte that is unknown or does not
+// fit the quality) are not keys: every key edit leaves them be.
 bool metaIsKeySig(const SmfEvent &ev);
 
 // Maps every pre-mutation SMF chunk and engine slot to its post-mutation

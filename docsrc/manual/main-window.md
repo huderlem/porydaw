@@ -83,9 +83,9 @@ everything else. Hide the row with `View -> Markers`.
 ### Song key
 
 The Markers row can also show the song's key. Right-click the row and choose
-*Set song key...* to pick a key (a tonic and Major or Minor). It shows as a small
-tag with the key's short name, like "Am" for A minor or "Bb" for B-flat major, at
-the start of the song. If the key changes partway through, right-click where it
+*Set song key...* to pick a key (a tonic, Major or Minor, and a mode). It shows as
+a small tag with the key's short name, like "Am" for A minor or "Bb" for B-flat
+major, at the start of the song. If the key changes partway through, right-click where it
 changes and choose *Set key here...*; each change gets its own tag, and the key
 lasts until the next one. Hover a tag for the key's full name.
 
@@ -102,6 +102,15 @@ the right of a tag to add a marker exactly where the key changes, or right-click
 tag and choose *Add marker here...*. When a marker is already there, the tag's
 right-click menu also renames, deletes or selects it, and you can still drag the
 marker by its edge just left of the tag.
+
+The *Mode* list picks a mode of the key: Ionian (plain major), Lydian or
+Mixolydian for a major key; Aeolian (natural minor), Dorian, Phrygian or Locrian
+for a minor one. Switching between Major and Minor sets it back to the plain
+scale. F major with Lydian is "F Lydian", tagged "F Lyd" ("Dm Dor" for D
+Dorian). The mode changes the scale the piano keys mark, but not the Roman
+numerals: those always count from the major (or natural minor) scale, so in F
+Lydian, G is still `II` and B dim is `#iv°`. Other music programs read a moded
+key as its plain major or minor key (F Lydian as F major).
 
 Keys where the same notes have two spellings, like F# major and Gb major, are
 offered both ways, so the key reads the way you think of it. Keys are saved in the
@@ -198,7 +207,8 @@ region, the piano keys at the left of the roll mark that chord's notes in every
 octave: a dot on each chord note, with the root circled. A slash chord's bass
 note is marked like the other chord notes. When the song has a key, the other
 notes of its scale get a smaller, fainter dot, so you can see at a glance which
-notes fit. In minor keys that's the natural minor scale.
+notes fit. In minor keys that's the natural minor scale, and in a key with a mode
+it's the mode's scale (F Lydian marks B, not Bb).
 
 In an ordinary marker's region, or under `N.C.`, only the scale is marked (and
 nothing at all if the song has no key). The marks are hidden for a drum kit, a

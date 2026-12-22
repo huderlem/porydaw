@@ -11,6 +11,7 @@
 #include <QFontMetricsF>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
@@ -822,6 +823,80 @@ void checkKeyType()
               SongKey{-6, true}.scalePitchClasses() == Scale{3, 5, 6, 8, 10, 11, 1} &&
               SongKey{-2, false}.scalePitchClasses() == Scale{10, 0, 2, 3, 5, 7, 9},
           "a key's scale pitch classes are wrong");
+
+    // Modes: every signature in every mode of its quality round-trips; the
+    // default mode keeps the standard two bytes, the others add a third.
+    check(SongKey::modesFor(false) ==
+                  std::vector<KeyMode>{KeyMode::Natural, KeyMode::Lydian, KeyMode::Mixolydian} &&
+              SongKey::modesFor(true) == std::vector<KeyMode>{KeyMode::Natural, KeyMode::Dorian,
+                                                              KeyMode::Phrygian, KeyMode::Locrian},
+          "modes: modesFor is not the quality's modes, the default first");
+    for (int minor = 0; minor <= 1; minor++) {
+        for (const KeyMode mode : SongKey::modesFor(minor != 0)) {
+            for (const SongKey &plain : SongKey::all(minor != 0)) {
+                SongKey key = plain;
+                key.mode = mode;
+                const QByteArray payload = key.metaPayload();
+                const bool natural = mode == KeyMode::Natural;
+                const std::optional<SongKey> back = SongKey::fromMetaPayload(payload);
+                if (!check(back && *back == key && payload.size() == (natural ? 2 : 3) &&
+                               payload.left(2) == plain.metaPayload() &&
+                               (natural || uint8_t(payload[2]) == uint8_t(mode)) &&
+                               key.modeFits() && (natural || key != plain) &&
+                               key.tonicPc() == plain.tonicPc(),
+                           "modes: a moded key did not round-trip through its payload"))
+                    std::fprintf(stderr, "  %s\n", qUtf8Printable(key.name()));
+            }
+        }
+    }
+    // Names, short names and the mode in the third byte (F Lydian is the F
+    // major signature).
+    const SongKey fLydian{-1, false, KeyMode::Lydian};
+    const SongKey gMixolydian{1, false, KeyMode::Mixolydian};
+    const SongKey dDorian{-1, true, KeyMode::Dorian};
+    const SongKey ePhrygian{1, true, KeyMode::Phrygian};
+    const SongKey bLocrian{2, true, KeyMode::Locrian};
+    check(fLydian.name() == QStringLiteral("F Lydian") &&
+              gMixolydian.name() == QStringLiteral("G Mixolydian") &&
+              dDorian.name() == QStringLiteral("D Dorian") &&
+              ePhrygian.name() == QStringLiteral("E Phrygian") &&
+              bLocrian.name() == QStringLiteral("B Locrian") &&
+              SongKey{-1, false}.name() == QStringLiteral("F major") &&
+              SongKey{0, true}.name() == QStringLiteral("A minor"),
+          "modes: a moded key's name is wrong");
+    check(fLydian.shortName() == QStringLiteral("F Lyd") &&
+              gMixolydian.shortName() == QStringLiteral("G Mix") &&
+              dDorian.shortName() == QStringLiteral("Dm Dor") &&
+              ePhrygian.shortName() == QStringLiteral("Em Phr") &&
+              bLocrian.shortName() == QStringLiteral("Bm Loc") &&
+              SongKey{-1, false}.shortName() == QStringLiteral("F"),
+          "modes: a moded key's short name is wrong");
+    check(fLydian.metaPayload() == QByteArray("\xFF\x00\x01", 3) &&
+              SongKey::fromMetaPayload(QByteArray("\xFF\x00\x01", 3)) == fLydian &&
+              SongKey::fromMetaPayload(QByteArray("\x02\x01\x05", 3)) == bLocrian,
+          "modes: F Lydian is not FF 59 03 FF 00 01");
+    check(fLydian != SongKey{-1, false} && SongKey{-1, false} == SongKey{-1, false},
+          "modes: keys that differ only in mode compare equal");
+    // Malformed moded payloads: a mode of the other quality, an unknown
+    // mode, mode 0 in a third byte, a fourth byte, or a bad signature.
+    const QByteArray badModes[] = {QByteArray("\x00\x00\x03", 3), QByteArray("\x00\x00\x05", 3),
+                                   QByteArray("\x00\x01\x01", 3), QByteArray("\x00\x01\x02", 3),
+                                   QByteArray("\x00\x00\x06", 3), QByteArray("\x00\x01\xFF", 3),
+                                   QByteArray("\x00\x01\x00", 3), QByteArray("\x00\x00\x01\x00", 4),
+                                   QByteArray("\x08\x00\x01", 3), QByteArray("\x00\x02\x03", 3)};
+    for (const QByteArray &payload : badModes)
+        check(!SongKey::fromMetaPayload(payload), "modes: a malformed moded payload was read");
+    check(!SongKey{0, false, KeyMode::Dorian}.modeFits() &&
+              !SongKey{0, true, KeyMode::Lydian}.modeFits() &&
+              SongKey{0, true, KeyMode::Natural}.modeFits(),
+          "modes: modeFits does not follow the quality");
+    // The mode's scale.
+    check(fLydian.scalePitchClasses() == Scale{5, 7, 9, 11, 0, 2, 4} &&
+              gMixolydian.scalePitchClasses() == Scale{7, 9, 11, 0, 2, 4, 5} &&
+              dDorian.scalePitchClasses() == Scale{2, 4, 5, 7, 9, 11, 0} &&
+              ePhrygian.scalePitchClasses() == Scale{4, 5, 7, 9, 11, 0, 2} &&
+              bLocrian.scalePitchClasses() == Scale{11, 0, 2, 4, 5, 7, 9},
+          "modes: a mode's scale pitch classes are wrong");
 }
 
 SmfEvent keyMeta(uint64_t tick, const QByteArray &payload)
@@ -1091,6 +1166,38 @@ void checkKeyDocument(const SongInfo &info, const SmfFile &base, uint64_t u)
         while (undo->index() >= changed)
             undo->undo();
 
+        // A mode makes a rescued key differ from the key in force: A Dorian
+        // at 4u is not the A minor before the cut, so it takes the seam,
+        // its three bytes intact; a whole-song insert shifts it intact too.
+        {
+            const int unmoded = undo->index();
+            const auto modedAt = [&](uint64_t tick) {
+                for (const auto &k : rawKeyMetas(doc)) {
+                    if (std::get<1>(k) == tick && std::get<2>(k) == QByteArray("\x00\x01\x03", 3))
+                        return true;
+                }
+                return false;
+            };
+            check(doc.setKey(4 * u, SongKey{0, true, KeyMode::Dorian}) &&
+                      doc.removeTimeRange(3 * u, 4 * u + 1, whole),
+                  "modes: the moded seam delete pushed nothing");
+            want = {{1 * u, "A minor"},
+                    {3 * u, "A Dorian"},
+                    {5 * u - span, "Bb major"},
+                    {6 * u - span, "A minor"}};
+            if (!check(keyList(doc) == want && modedAt(3 * u),
+                       "modes: a rescued A Dorian was dropped as equal to A minor, or lost its "
+                       "mode byte"))
+                dumpKeys(keyList(doc));
+            undo->undo();
+            check(doc.insertTimeRange(2 * u, u, whole) && nameAt(5 * u) == "A Dorian" &&
+                      modedAt(5 * u),
+                  "modes: a whole-song insert did not shift a moded key intact");
+            undo->undo();
+            while (undo->index() > unmoded)
+                undo->undo();
+        }
+
         // A cut reaching the song end rescues nothing.
         uint64_t songEnd = 0;
         for (const SmfTrack &t : doc.smf().tracks)
@@ -1113,15 +1220,52 @@ void checkKeyDocument(const SongInfo &info, const SmfFile &base, uint64_t u)
         check(doc.smf().write() == bytes, "keys: the ripples did not all undo");
     }
 
+    // Modes: a change that only switches the mode is a change, written as
+    // a three-byte payload in place; back to the default mode is two bytes
+    // again; a mode that does not fit the quality is refused.
+    {
+        const int before = undo->index();
+        const auto payloadAt = [&](uint64_t tick) {
+            for (const auto &k : rawKeyMetas(doc)) {
+                if (std::get<1>(k) == tick && SongKey::fromMetaPayload(std::get<2>(k)))
+                    return std::get<2>(k);
+            }
+            return QByteArray();
+        };
+        const SongKey gMix{1, false, KeyMode::Mixolydian};
+        check(doc.setKey(3 * u, gMix) && undo->index() == before + 1 &&
+                  nameAt(3 * u) == "G Mixolydian" &&
+                  payloadAt(3 * u) == QByteArray("\x01\x00\x02", 3) && keyEventsAt(doc, 3 * u) == 1,
+              "modes: a mode-only change was not one in-place undo step");
+        check(!doc.setKey(3 * u, gMix) && undo->index() == before + 1,
+              "modes: an unchanged moded key pushed a command");
+        check(!doc.setKey(3 * u, SongKey{1, false, KeyMode::Dorian}) &&
+                  !doc.setKey(7 * u, SongKey{0, true, KeyMode::Lydian}) &&
+                  !doc.setKey(7 * u, SongKey{0, false, KeyMode(9)}) && undo->index() == before + 1,
+              "modes: a mode that does not fit the quality was written");
+        check(doc.setKey(3 * u, SongKey{1, false}) && undo->index() == before + 2 &&
+                  nameAt(3 * u) == "G major" && payloadAt(3 * u) == QByteArray("\x01\x00", 2),
+              "modes: back to the default mode was not a change to two bytes");
+        undo->undo();
+        undo->undo();
+        check(doc.smf().write() == bytes && undo->index() == before,
+              "modes: undoing the mode changes did not restore the bytes");
+    }
+
     // Save and reload.
     {
         check(doc.setKey(u / 2, SongKey{4, true}), "keys: adding before the save failed");
+        const SongKey fLydian{-1, false, KeyMode::Lydian};
+        check(doc.setKey(u / 4, fLydian), "modes: adding a moded key before the save failed");
         QString saveError;
         check(doc.save(&saveError), "keys: saving the song failed");
         SongDocument reloaded;
         check(reloaded.load(info, &error) && reloaded.keyAt(u / 2) == SongKey{4, true} &&
                   reloaded.smf().write() == doc.smf().write(),
               "keys: a saved key did not reload, or the file changed on reload");
+        check(reloaded.keyAt(u / 4) == fLydian && reloaded.keyAt(u / 4)->name() == "F Lydian" &&
+                  reloaded.smf().write().contains(QByteArray("\xFF\x59\x03\xFF\x00\x01", 6)),
+              "modes: a saved moded key did not reload as FF 59 03 FF 00 01");
     }
 }
 
@@ -1271,14 +1415,15 @@ void checkDeleteTrackClamp(const SongInfo &info)
         insertEvent(tr, off);
     }
     // Chunk 0 ends at 384 with a marker there; chunk 1 at 480 with
-    // markers at 400 (dropped: 384 is taken) and keys at 420 (pulled back
-    // to 384) and 450 (dropped), a malformed key at 470, and one of each
-    // inside chunk 0's span (rescued as is).
+    // markers at 400 (dropped: 384 is taken) and keys at 420 (G Dorian, a
+    // three-byte payload, pulled back to 384) and 450 (dropped), a
+    // malformed key at 470, and one of each inside chunk 0's span (rescued
+    // as is).
     insertEvent(smf.tracks[0], textMeta(384, 0x06, "End"));
     insertEvent(smf.tracks[1], textMeta(96, 0x06, "Early"));
     insertEvent(smf.tracks[1], textMeta(400, 0x06, "Late"));
     insertEvent(smf.tracks[1], textMeta(96, 0x59, QByteArray("\x01\x00", 2)));
-    insertEvent(smf.tracks[1], textMeta(420, 0x59, QByteArray("\xFE\x01", 2)));
+    insertEvent(smf.tracks[1], textMeta(420, 0x59, QByteArray("\xFE\x01\x03", 3)));
     insertEvent(smf.tracks[1], textMeta(450, 0x59, QByteArray("\x03\x00", 2)));
     insertEvent(smf.tracks[1], textMeta(470, 0x59, QByteArray("\x0A\x00", 2)));
     smf.tracks[0].endTick = 384;
@@ -1307,10 +1452,15 @@ void checkDeleteTrackClamp(const SongInfo &info)
           "clamp: Delete Track did not keep, pull back or drop the rescued markers");
     const auto keys = keyList(doc);
     if (!check(
-            keys == std::vector<std::pair<uint64_t, QString>>{{96, "G major"}, {384, "G minor"}} &&
+            keys == std::vector<std::pair<uint64_t, QString>>{{96, "G major"}, {384, "G Dorian"}} &&
                 keyEventsAt(doc, 384) == 1,
             "clamp: Delete Track did not keep, pull back or drop the rescued keys"))
         dumpKeys(keys);
+    bool modedKept = false;
+    for (const auto &k : rawKeyMetas(doc))
+        modedKept = modedKept || (std::get<0>(k) == 0 && std::get<1>(k) == 384 &&
+                                  std::get<2>(k) == QByteArray("\xFE\x01\x03", 3));
+    check(modedKept, "clamp: Delete Track did not move the moded key's three bytes to chunk 0");
     bool malformedLeft = false;
     for (const SmfTrack &track : doc.smf().tracks) {
         for (const SmfEvent &ev : track.events)
@@ -2767,6 +2917,140 @@ void checkKeyStrip(const SongInfo &info, uint64_t bar)
               "chips: double-clicking a chip did not open its picker");
     }
 
+    // Modes: the picker's Mode list holds the quality's modes, the default
+    // first; switching the quality refills it and resets it to the default;
+    // a moded key presets it; the strip, the event list and the no-change
+    // rule for a new key all see the mode.
+    {
+        const auto items = [](QComboBox *combo) {
+            QStringList out;
+            for (int i = 0; combo && i < combo->count(); i++)
+                out << combo->itemText(i);
+            return out;
+        };
+        const QStringList wantMajor{QStringLiteral("Ionian (major)"), QStringLiteral("Lydian"),
+                                    QStringLiteral("Mixolydian")};
+        const QStringList wantMinor{QStringLiteral("Aeolian (natural minor)"),
+                                    QStringLiteral("Dorian"), QStringLiteral("Phrygian"),
+                                    QStringLiteral("Locrian")};
+        const int before = undo->index();
+        bool seen = false;
+        QStringList majorModes, minorModes;
+        int majorIndex = -1, minorIndex = -1;
+        SongKey lydian{99, false}, toMinor{99, false};
+        DialogAnswerer pick(
+            [&](QDialog *d) {
+                auto *picker = qobject_cast<KeyPickerDialog *>(d);
+                auto *mode = d->findChild<QComboBox *>(QStringLiteral("keyMode"));
+                auto *minor = d->findChild<QRadioButton *>(QStringLiteral("keyMinor"));
+                if (!picker || !mode || !minor)
+                    return false;
+                majorModes = items(mode);
+                majorIndex = mode->currentIndex();
+                mode->setCurrentIndex(mode->findData(int(KeyMode::Lydian)));
+                lydian = picker->key();
+                minor->click();
+                minorModes = items(mode);
+                minorIndex = mode->currentIndex();
+                toMinor = picker->key();
+                if (!pickKey(d, QStringLiteral("D"), true))
+                    return false;
+                mode->setCurrentIndex(mode->findData(int(KeyMode::Dorian)));
+                return true;
+            },
+            &seen);
+        view.editKeyAt(midBridge);
+        check(seen && majorModes == wantMajor && majorIndex == 0 && minorModes == wantMinor &&
+                  minorIndex == 0,
+              "modes: the picker's Mode list is not the quality's modes, the default first");
+        check(lydian == SongKey{-6, false, KeyMode::Lydian} && toMinor == SongKey{3, true},
+              "modes: the picker's key() lost the mode, or a quality switch kept it");
+        const SongKey dDorian{-1, true, KeyMode::Dorian};
+        check(doc.keyAt(midBridge) == dDorian && undo->index() == before + 1 &&
+                  chipAt(view.keyChips(), midBridge) &&
+                  chipAt(view.keyChips(), midBridge)->text == QStringLiteral("Key: D Dorian"),
+              "modes: the picker did not write D Dorian as one step");
+        view.commitEditCursor(midBridge + 1);
+        check(view.currentKey() == dDorian, "modes: the view's current key lost the mode");
+        view.commitEditCursor(midBridge + 2);
+        const songview::KeyReadout readout = view.markerKeyReadout();
+        check(readout.text.contains(QStringLiteral("Dor")) && readout.tick == midBridge,
+              "modes: the gutter readout does not show the mode");
+
+        // A moded key presets the picker; a quality switch from it resets
+        // the mode.
+        bool presetSeen = false;
+        SongKey preset{99, false}, switched{99, false};
+        QString presetText;
+        DialogAnswerer again(
+            [&](QDialog *d) {
+                auto *picker = qobject_cast<KeyPickerDialog *>(d);
+                auto *mode = d->findChild<QComboBox *>(QStringLiteral("keyMode"));
+                auto *major = d->findChild<QRadioButton *>(QStringLiteral("keyMajor"));
+                if (!picker || !mode || !major)
+                    return false;
+                preset = picker->key();
+                presetText = mode->currentText();
+                major->click();
+                switched = picker->key();
+                return false;
+            },
+            &presetSeen);
+        view.editKeyAt(midBridge);
+        check(presetSeen && preset == dDorian && presetText == QStringLiteral("Dorian") &&
+                  switched == SongKey{2, false} && undo->index() == before + 1,
+              "modes: a moded key did not preset the picker, or Major kept Dorian");
+
+        // The event list names the mode.
+        {
+            view.setEventListVisible(true);
+            auto *chunk = view.findChild<QComboBox *>(QStringLiteral("eventListChunk"));
+            auto *table = view.findChild<QTableView *>(QStringLiteral("eventListTable"));
+            bool named = false;
+            if (chunk && table && table->model()) {
+                const int index = chunk->findData(0);
+                chunk->setCurrentIndex(index);
+                emit chunk->activated(index);
+                QCoreApplication::processEvents();
+                const QAbstractItemModel *model = table->model();
+                for (int r = 0; r < model->rowCount() && !named; r++) {
+                    for (int c = 0; c < model->columnCount(); c++)
+                        named = named || model->index(r, c).data().toString() ==
+                                             QStringLiteral("Key signature D Dorian");
+                }
+            }
+            check(named, "modes: the event list does not name the key's mode");
+            view.setEventListVisible(false);
+        }
+
+        // A new key where only the mode differs from the key in force is a
+        // change; the untouched preset (the same mode) is not.
+        const uint64_t later = midBridge + bar / 4;
+        bool untouchedSeen = false;
+        DialogAnswerer untouched([](QDialog *) { return true; }, &untouchedSeen);
+        view.editKeyAt(later);
+        check(untouchedSeen && undo->index() == before + 1 && !doc.findKeySig(later, nullptr),
+              "modes: an untouched picker restated the moded key in force");
+        bool naturalSeen = false;
+        DialogAnswerer natural(
+            [](QDialog *d) {
+                auto *mode = d->findChild<QComboBox *>(QStringLiteral("keyMode"));
+                if (!mode)
+                    return false;
+                mode->setCurrentIndex(mode->findData(int(KeyMode::Natural)));
+                return true;
+            },
+            &naturalSeen);
+        view.editKeyAt(later);
+        check(naturalSeen && undo->index() == before + 2 && doc.findKeySig(later, nullptr) &&
+                  doc.keyAt(later) == SongKey{-1, true},
+              "modes: a new key differing only in mode from the key in force was not written");
+        undo->undo();
+        undo->undo();
+        check(undo->index() == before && doc.keyAt(midBridge) == SongKey{-6, false},
+              "modes: undoing the mode edits failed");
+    }
+
     // currentKey follows the edit cursor; currentKeyChanged fires when the
     // key in force changes, never for a same-key crossing or a note edit.
     {
@@ -4137,6 +4421,22 @@ void checkChordGuide(const SongInfo &info, uint64_t bar)
     scaleOnly.tonic = 9;
     view.commitEditCursor(verse + 10);
     rowsShow(scaleOnly, "guide: a plain label's region does not show the scale alone");
+    // A mode changes the scale (A Dorian's F#), not the numerals: IV is
+    // still D major.
+    {
+        check(doc.setKey(0, SongKey{0, true, KeyMode::Dorian}), "guide: A Dorian was not set");
+        ChordGuide dorian = scaleOnly;
+        dorian.scaleTones = mask({9, 11, 0, 2, 4, 6, 7});
+        rowsShow(dorian, "guide: A Dorian's region does not show the Dorian scale");
+        view.commitEditCursor(four);
+        ChordGuide dorianIV = dorian;
+        dorianIV.chordTones = mask({2, 6, 9});
+        dorianIV.root = 2;
+        rowsShow(dorianIV, "guide: IV in A Dorian is not D major over the Dorian scale");
+        doc.undoStack()->undo();
+        view.commitEditCursor(verse + 10);
+        rowsShow(scaleOnly, "guide: undoing A Dorian did not restore the minor scale");
+    }
     // The numeral IV in A minor: D major (F# on a black key).
     ChordGuide dMajor = scaleOnly;
     dMajor.chordTones = mask({2, 6, 9});
@@ -4910,7 +5210,9 @@ void checkBuildLimit(const QString &projectRoot, const QString &mid2agbArg)
             continue;
         const uint64_t limit = doc.markerTickLimit();
         const uint64_t end0 = doc.smf().tracks[0].endTick;
-        const SongKey key{doc.keyAt(limit).value_or(SongKey{}).sf == 3 ? 4 : 3, true};
+        // A moded key: its 3-byte payload must not change the build either.
+        const SongKey key{doc.keyAt(limit).value_or(SongKey{}).sf == 3 ? 4 : 3, true,
+                          KeyMode::Dorian};
         expect(!doc.findMarker(limit, nullptr) &&
                    doc.setMarker(limit, QStringLiteral("At the limit")) && doc.setKey(limit, key),
                "a marker or key at the limit was refused");
@@ -5138,6 +5440,97 @@ bool MainWindow::runMarkerCheck(const QString &projectRoot, const QString &songL
         check(!enabled && !doc.findKeySig(0, nullptr) && undo->index() == before,
               "a locked song's Key row was editable or wrote a key");
         doc.setLocked(false);
+
+        // The Key row's mode list: the chosen key's quality's modes, the
+        // default first, disabled for None; refilled (back to the default)
+        // when the quality changes, kept across a same-quality key; preset
+        // from a moded key and never dropped by an unrelated OK.
+        const auto settings = [&](const std::function<bool(QComboBox *, QComboBox *)> &fn) {
+            bool seen = false;
+            DialogAnswerer answerMode(
+                [&](QDialog *d) {
+                    auto *key = d->findChild<QComboBox *>(QStringLiteral("songKey"));
+                    auto *mode = d->findChild<QComboBox *>(QStringLiteral("songKeyMode"));
+                    if (!qobject_cast<SongSettingsDialog *>(d) || !key || !mode)
+                        return false;
+                    return fn(key, mode);
+                },
+                &seen);
+            openSongSettings();
+            return seen;
+        };
+        const auto items = [](QComboBox *combo) {
+            QStringList out;
+            for (int i = 0; i < combo->count(); i++)
+                out << combo->itemText(i);
+            return out;
+        };
+        const QStringList wantMajor{QStringLiteral("Ionian (major)"), QStringLiteral("Lydian"),
+                                    QStringLiteral("Mixolydian")};
+        const QStringList wantMinor{QStringLiteral("Aeolian (natural minor)"),
+                                    QStringLiteral("Dorian"), QStringLiteral("Phrygian"),
+                                    QStringLiteral("Locrian")};
+        bool noneDisabled = false, majorList = false, keyBuddy = false;
+        check(settings([&](QComboBox *key, QComboBox *mode) {
+                  noneDisabled = !mode->isEnabled() && mode->count() == 0;
+                  for (const QLabel *label : key->window()->findChildren<QLabel *>())
+                      keyBuddy = keyBuddy || label->buddy() == key;
+                  key->setCurrentIndex(key->findText(QStringLiteral("F major")));
+                  majorList =
+                      mode->isEnabled() && items(mode) == wantMajor && mode->currentIndex() == 0;
+                  mode->setCurrentIndex(mode->findData(int(KeyMode::Lydian)));
+                  return true;
+              }) &&
+                  noneDisabled && majorList,
+              "Song Settings' mode list is not disabled for None, or not the major modes");
+        check(keyBuddy, "Song Settings' Key label lost its buddy (Alt+K) to the mode row");
+        check(doc.keyAt(0) == SongKey{-1, false, KeyMode::Lydian} && undo->index() == before + 1,
+              "Song Settings did not set F Lydian");
+        bool kept = false, refilled = false, reset = false, sameQuality = false;
+        check(settings([&](QComboBox *key, QComboBox *mode) {
+                  kept = key->currentText() == QStringLiteral("F major") &&
+                         mode->currentText() == QStringLiteral("Lydian");
+                  key->setCurrentIndex(key->findText(QStringLiteral("G major")));
+                  sameQuality = mode->currentText() == QStringLiteral("Lydian");
+                  key->setCurrentIndex(key->findText(QStringLiteral("D minor")));
+                  refilled = items(mode) == wantMinor && mode->currentIndex() == 0;
+                  key->setCurrentIndex(key->findText(QStringLiteral("F major")));
+                  reset = items(mode) == wantMajor && mode->currentIndex() == 0;
+                  return false;
+              }) &&
+                  kept && sameQuality && refilled && reset,
+              "Song Settings' mode list did not preset, keep or refill as the key changed");
+        check(settings([](QComboBox *, QComboBox *) { return true; }) &&
+                  doc.keyAt(0) == SongKey{-1, false, KeyMode::Lydian} &&
+                  undo->index() == before + 1,
+              "an unchanged Song Settings dropped the key's mode or pushed a command");
+        check(settings([](QComboBox *, QComboBox *mode) {
+                  mode->setCurrentIndex(mode->findData(int(KeyMode::Mixolydian)));
+                  return true;
+              }) &&
+                  doc.keyAt(0) == SongKey{-1, false, KeyMode::Mixolydian} &&
+                  undo->index() == before + 2,
+              "Song Settings did not write a mode-only change");
+        check(settings([](QComboBox *key, QComboBox *mode) {
+                  key->setCurrentIndex(key->findText(QStringLiteral("D minor")));
+                  mode->setCurrentIndex(mode->findData(int(KeyMode::Dorian)));
+                  return true;
+              }) &&
+                  doc.keyAt(0) == SongKey{-1, true, KeyMode::Dorian} && undo->index() == before + 3,
+              "Song Settings did not set D Dorian");
+        doc.setLocked(true);
+        bool lockedMode = true;
+        settings([&](QComboBox *, QComboBox *mode) {
+            lockedMode = mode->isEnabled();
+            return false;
+        });
+        check(!lockedMode, "a locked song's mode list was editable");
+        doc.setLocked(false);
+        undo->undo();
+        undo->undo();
+        undo->undo();
+        check(doc.smf().write() == bytes && undo->index() == before,
+              "undoing Song Settings' mode edits did not restore the file");
     }
 
     // Typing in the marker editor (usability fixes 2026-12-21): through the

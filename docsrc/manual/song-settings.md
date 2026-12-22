@@ -30,9 +30,11 @@ stealing channels); when to raise/lower it. -->
 
 ## Key
 
-The key the song starts in, or *None*. It's shown in the
-[Markers](main-window.md#song-key) row and saved in the song's `.mid` file, not with
-the other settings; it never changes how the song sounds in-game. Key changes later
+The key the song starts in, or *None*, and its mode beside it (Ionian, Lydian or
+Mixolydian for a major key; Aeolian, Dorian, Phrygian or Locrian for a minor one;
+picking a key of the other quality sets the mode back to the plain scale). It's
+shown in the [Markers](main-window.md#song-key) row and saved in the song's `.mid`
+file, not with the other settings; it never changes how the song sounds in-game. Key changes later
 in the song are set from the Markers row.
 
 ## Exact gate

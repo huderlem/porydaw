@@ -268,6 +268,37 @@ side (the engine's volMR/volML), and the classic m4a mixer sums channels
 into 8-bit lanes that wrap instead of clipping, so a loud chord overflowed.
 VOL 100 leaves about 2 dB more headroom besides.
 
+**As built: key modes 2026-12-21** (user ask: "F major Lydian"). Decisions
+the user confirmed: (1) the modes follow the quality — major Ionian (the
+default), Lydian, Mixolydian; minor Aeolian (the default), Dorian, Phrygian,
+Locrian; no harmonic / melodic minor. (2) Storage is a third byte on the key
+meta, `FF 59 03 sf mi mode` (`KeyMode` in `src/core/songkey.h`: Lydian 1,
+Mixolydian 2, Dorian 3, Phrygian 4, Locrian 5, fixed forever); `sf`/`mi` stay
+the parallel major / natural-minor signature (F Lydian is sf −1, mi 0, so
+other tools read F major); a default-mode key keeps the 2-byte payload, so
+existing files round-trip unchanged. A 3-byte payload whose mode byte is 0,
+unknown, or of the other quality is malformed like any other (no key, never
+touched by key edits) — 0 is rejected rather than read as the plain key so
+each key has exactly one payload. (3) Roman numerals are unchanged: numeral
+names, numeral input, chord spelling and detection stay relative to the
+major / natural-minor scale of the key's quality (in F Lydian, G is `II` and
+B dim `#iv°`); `chord.cpp` never used `scalePitchClasses()`, so it needed no
+change, and `--chordcheck` asserts every numeral, spelling, tone name and
+detection is identical across a tonic's modes. The mode changes only the
+scale (`scalePitchClasses()`: the key-column guide, the script API's
+`scale`), the names (`name()` "F Lydian", `shortName()` "F Lyd" / "Dm Dor")
+and equality (so a new key that differs from the key in force only in mode
+is written, and a mode-only change is one in-place undo step). The picker's
+old "Mode:" radio row is now "Quality:", with a "Mode:" combo (`keyMode`)
+under it listing the quality's modes, the default first ("Ionian (major)" /
+"Aeolian (natural minor)"); switching quality refills it and resets to the
+default. Song Settings' key row has a mode combo beside it (`songKeyMode`),
+refilled (default) only when the chosen key's quality changes, disabled for
+None. Scripts: key objects gain `mode` ("ionian", "lydian", …), `edit.setKey`
+and `music` key arguments take `{sharps, minor, mode}` and names like
+"F lydian", "F major lydian", "D minor dorian", "Dm Dor"; a mode of the
+other quality is refused (throws, or `parseKey` → null).
+
 Not planned here: a second strip for sections vs chords, stamping chord
 notes into a track, transposing chord labels with a whole-song transpose,
 grid-row tinting for chord tones. Each can follow without changing storage.

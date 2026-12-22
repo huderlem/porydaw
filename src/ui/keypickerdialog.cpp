@@ -29,11 +29,17 @@ KeyPickerDialog::KeyPickerDialog(const QString &title, const SongKey &initial, Q
     auto *group = new QButtonGroup(this);
     group->addButton(m_major);
     group->addButton(m_minor);
-    auto *modes = new QHBoxLayout;
-    modes->addWidget(m_major);
-    modes->addWidget(m_minor);
-    modes->addStretch(1);
-    form->addRow(tr("Mode:"), modes);
+    auto *quality = new QHBoxLayout;
+    quality->addWidget(m_major);
+    quality->addWidget(m_minor);
+    quality->addStretch(1);
+    form->addRow(tr("Quality:"), quality);
+
+    m_mode = new QComboBox(this);
+    m_mode->setObjectName(QStringLiteral("keyMode"));
+    m_mode->setToolTip(tr("The scale the key-column guide and scripts use. Chord numerals stay "
+                          "relative to the major or natural minor scale."));
+    form->addRow(tr("Mo&de:"), m_mode); // &OK takes O
 
     auto *layout = new QVBoxLayout(this);
     layout->addLayout(form);
@@ -43,7 +49,7 @@ KeyPickerDialog::KeyPickerDialog(const QString &title, const SongKey &initial, Q
     layout->addWidget(buttons);
 
     setKey(initial);
-    connect(m_minor, &QRadioButton::toggled, this, [this] { modeChanged(); });
+    connect(m_minor, &QRadioButton::toggled, this, [this] { qualityChanged(); });
 }
 
 QString KeyPickerDialog::signatureText(const SongKey &key)
@@ -67,9 +73,26 @@ void KeyPickerDialog::fillTonics(bool minor)
     m_listMinor = minor;
 }
 
+QString KeyPickerDialog::modeText(KeyMode mode, bool minor)
+{
+    const QString name = SongKey::modeName(mode, minor);
+    if (mode != KeyMode::Natural)
+        return name;
+    return minor ? tr("%1 (natural minor)").arg(name) : tr("%1 (major)").arg(name);
+}
+
+void KeyPickerDialog::fillModes(bool minor)
+{
+    const QSignalBlocker block(m_mode);
+    m_mode->clear();
+    for (const KeyMode mode : SongKey::modesFor(minor))
+        m_mode->addItem(modeText(mode, minor), int(mode));
+}
+
 SongKey KeyPickerDialog::key() const
 {
-    return SongKey{m_tonic->currentData().toInt(), m_listMinor};
+    return SongKey{m_tonic->currentData().toInt(), m_listMinor,
+                   KeyMode(m_mode->currentData().toInt())};
 }
 
 void KeyPickerDialog::setKey(const SongKey &key)
@@ -81,9 +104,12 @@ void KeyPickerDialog::setKey(const SongKey &key)
     }
     fillTonics(key.minor);
     m_tonic->setCurrentIndex(std::max(0, m_tonic->findData(key.sf)));
+    fillModes(key.minor);
+    // A mode that does not fit the quality falls back to the default.
+    m_mode->setCurrentIndex(std::max(0, m_mode->findData(int(key.mode))));
 }
 
-void KeyPickerDialog::modeChanged()
+void KeyPickerDialog::qualityChanged()
 {
     const bool minor = m_minor->isChecked();
     if (minor == m_listMinor)
@@ -99,4 +125,6 @@ void KeyPickerDialog::modeChanged()
     }
     fillTonics(minor);
     m_tonic->setCurrentIndex(std::max(0, m_tonic->findData(next.sf)));
+    fillModes(minor); // the default mode first: Ionian or Aeolian
+    m_mode->setCurrentIndex(0);
 }

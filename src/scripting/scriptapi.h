@@ -672,15 +672,25 @@ bool installApi(ScriptHost &host, Plugin &plugin, QString *error);
 // Shared note → JS-object conversion.
 QVariantMap noteToVariant(const DocNote &note);
 // A key as scripts see it: {tonic (pitch class), tonicName, minor, sharps
-// (the signature's -7..7), name ("A minor"), scale (7 pitch classes)}.
+// (the signature's -7..7, the parallel major / natural minor one for a
+// mode), mode ("ionian", "aeolian", "lydian", "mixolydian", "dorian",
+// "phrygian", "locrian"), name ("A minor", "F Lydian"), scale (7 pitch
+// classes)}.
 QVariantMap keyToVariant(const SongKey &key);
+// A key object's mode string ("lydian", "Dor"; any case, full name or
+// three-letter abbreviation): the mode and the quality it belongs to
+// (ionian major, aeolian minor). False for anything else.
+bool parseModeName(const QString &word, KeyMode *mode, bool *minor);
 // A chord as scripts see it: {name, noChord, root, rootName, bass,
 // bassName, quality, pitchClasses, tones, keys, numeral}; root/rootName
 // null for N.C., bass/bassName null without a slash bass, numeral null
 // without a key.
 QVariantMap chordToVariant(const chord::Chord &chord, const std::optional<SongKey> &key);
 // "A minor", "Bb major", "Am", "Bbm", "F#", "C# minor": the key, or
-// nullopt. A tonic with no major/minor word is major; "m" is minor.
+// nullopt. A tonic with no major/minor word is major; "m" is minor. A mode
+// word may follow the quality or stand for it: "F lydian", "F major
+// lydian", "D dorian", "D minor dorian", "Dm Dor"; a mode of the other
+// quality ("D major dorian") is no key.
 std::optional<SongKey> parseKeyName(const QString &name);
 
 } // namespace scripting

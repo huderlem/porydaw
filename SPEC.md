@@ -643,14 +643,26 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   written to the first (mid2agb skips it: the build never changes). Several may
   exist (modulations): the key in force at a tick is the latest at or before it
   (`SongDocument::keyAt`; none before the first key, none at all without one).
-  One per tick (the last in chunk/event order wins, as for markers); a 0x59 whose
-  payload is malformed (not 2 bytes, `sf` out of range, `mi` > 1) is no key and no
-  key edit touches it. `SongKey` (src/core/songkey.h, no UI dependency) names the
+  One per tick (the last in chunk/event order wins, as for markers). A key may
+  carry a mode (`KeyMode`): major keys Ionian (the default), Lydian, Mixolydian;
+  minor keys Aeolian (the default), Dorian, Phrygian, Locrian. A non-default mode
+  rides in a third payload byte, `FF 59 03 sf mi mode` (Lydian 1, Mixolydian 2,
+  Dorian 3, Phrygian 4, Locrian 5; fixed forever); `sf`/`mi` keep their standard
+  meaning, the parallel major / natural-minor signature (F Lydian is sf −1, mi 0,
+  mode 1, so other tools read "F major"), and a default-mode key keeps the standard
+  2-byte payload (existing files round-trip byte for byte). A 0x59 whose payload
+  is malformed (not 2 or 3 bytes, `sf` out of range, `mi` > 1, a third byte that is
+  0, unknown, or a mode of the other quality) is no key and no key edit touches it.
+  `SongKey` (src/core/songkey.h, no UI dependency) names the
   30 signatures as their signature spells them ("A minor", "Bb major", "F# major";
-  the enharmonic pairs sf ±5/±6/±7 are distinct keys) and gives the major or
-  natural-minor scale's pitch classes. Each key change paints in the marker strip
+  the enharmonic pairs sf ±5/±6/±7 are distinct keys; a moded key by tonic and mode,
+  "F Lydian", "D Dorian") and gives the scale's pitch classes (major, natural
+  minor, or the mode's). The mode changes only the scale (the key-column guide,
+  the script API's `scale`), the names and key equality: Roman numerals, numeral
+  input and chord spelling stay relative to the major / natural-minor scale of the
+  key's quality (in F Lydian, G is `II` and B dim `#iv°`). Each key change paints in the marker strip
   as a compact pill at its tick (2 px right of the band edge) with the key's short
-  name, `SongKey::shortName()` ("Am", "F#", "Bbm"; tooltip "Key: A minor")
+  name, `SongKey::shortName()` ("Am", "F#", "Bbm", "F Lyd", "Dm Dor"; tooltip "Key: A minor")
   (`song_view_key_chip`, outline `song_view_key_chip_border`): a band label starting
   under a pill shifts right of it, the next pill or marker edge clips a pill (elided,
   then bare), and off-screen pills skip the text work. A pill takes the hit inside
@@ -674,9 +686,11 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   click on it, or its right-click → Change key… (editable songs), opens the picker
   on that key signature. Right-click elsewhere on the strip → Set key here… (the snapped
   tick, the picker preset to the key in force; choosing the key already in force
-  there writes nothing) — or, while the song has no key, Set song key… at tick 0. The picker: tonic (the mode's 15 signatures by pitch
-  class, both spellings of an enharmonic pair) and Major / Minor; switching mode
-  keeps the tonic and its flat side where it can. Keys never go past `markerTickLimit`
+  there writes nothing; a key differing from it only in mode is a change) — or, while the song has no key, Set song key… at tick 0. The picker: tonic (the quality's 15 signatures by pitch
+  class, both spellings of an enharmonic pair), Quality (Major / Minor) and Mode
+  (the quality's modes, the default first: "Ionian (major)", Lydian, Mixolydian /
+  "Aeolian (natural minor)", Dorian, Phrygian, Locrian); switching quality
+  keeps the tonic and its flat side where it can and resets the mode to the default. Keys never go past `markerTickLimit`
   (as markers). One undo step each (`SongDocument::setKey` —
   changes the key at the tick in place or adds one — and `deleteKey`). Ripple: as
   markers (whole-song edits only; a gap at tick 0 leaves a tick-0 key; Move/Delete
@@ -690,7 +704,8 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
   `SongView::currentKey()` is the key in force at `markerPositionTick()`;
   `currentKeyChanged` fires only when that key's value changes. Locked songs show
   keys read-only. The event list summarizes a valid 0x59 as "Key signature A
-  minor". `--markercheck` covers it.
+  minor" ("Key signature F Lydian"). `--markercheck` covers it (`--chordcheck`
+  checks that modes leave numerals alone).
 - **Chord markers** (docs/markers/PLAN.md M9–M11, M17–M19; parser `src/core/chord.h`,
   no UI dependency): a marker whose whole trimmed label parses as a chord symbol
   (§3 grammar: root `A`–`G` + `#`/`b`; `m min mi - maj Maj dim ° aug + ø sus2 sus4 sus`,
@@ -808,7 +823,9 @@ It never touches `song_table.inc`, `include/constants/songs.h`, `ld_script.ld`,
 - **Song Settings dialog:** the `midi.cfg` flags presented as friendly controls
   (voicegroup dropdown, reverb slider, master volume, priority, exact-gate toggle),
   plus the song's Key (the tick-0 Key Signature, None or one of the 30
-  signatures; written to the `.mid` with the flags as one undo step; disabled on a
+  signatures, with a Mode list beside it holding the chosen key's quality's modes —
+  refilled back to the default when the quality changes, disabled for None;
+  written to the `.mid` with the flags as one undo step; disabled on a
   locked song).
 - **MIDI event list** (View → MIDI Event List; swaps in for the piano roll):
   every event of one SMF chunk as an editable table row — tick, type, channel,

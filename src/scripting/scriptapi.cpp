@@ -394,10 +394,28 @@ QVariantMap keyToVariant(const SongKey &key)
     QVariantList scale;
     for (const int pc : key.scalePitchClasses())
         scale.append(pc);
-    return {
-        {QStringLiteral("tonic"), key.tonicPc()}, {QStringLiteral("tonicName"), key.tonicName()},
-        {QStringLiteral("minor"), key.minor},     {QStringLiteral("sharps"), key.sf},
-        {QStringLiteral("name"), key.name()},     {QStringLiteral("scale"), scale}};
+    return {{QStringLiteral("tonic"), key.tonicPc()},
+            {QStringLiteral("tonicName"), key.tonicName()},
+            {QStringLiteral("minor"), key.minor},
+            {QStringLiteral("sharps"), key.sf},
+            {QStringLiteral("name"), key.name()},
+            {QStringLiteral("scale"), scale},
+            {QStringLiteral("mode"), SongKey::modeName(key.mode, key.minor).toLower()}};
+}
+
+bool parseModeName(const QString &word, KeyMode *mode, bool *minor)
+{
+    for (const bool quality : {false, true}) {
+        for (const KeyMode m : SongKey::modesFor(quality)) {
+            if (word.compare(SongKey::modeName(m, quality), Qt::CaseInsensitive) == 0 ||
+                word.compare(SongKey::modeAbbreviation(m, quality), Qt::CaseInsensitive) == 0) {
+                *mode = m;
+                *minor = quality;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 QVariantMap chordToVariant(const chord::Chord &c, const std::optional<SongKey> &key)
@@ -434,28 +452,77 @@ std::optional<SongKey> parseKeyName(const QString &name)
     chord::SpelledNote tonic;
     if (!chord::readNote(t, &i, &tonic))
         return std::nullopt;
-    const QString mode = t.mid(i).trimmed();
-    bool minor;
-    if (mode.isEmpty() || mode.compare(QLatin1String("major"), Qt::CaseInsensitive) == 0 ||
-        mode.compare(QLatin1String("maj"), Qt::CaseInsensitive) == 0 || mode == QLatin1String("M"))
-        minor = false;
-    else if (mode.compare(QLatin1String("minor"), Qt::CaseInsensitive) == 0 ||
-             mode.compare(QLatin1String("min"), Qt::CaseInsensitive) == 0 ||
-             mode == QLatin1String("m"))
-        minor = true;
-    else
+    const QStringList words = t.mid(i).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    qsizetype w = 0;
+    // An optional quality word, then an optional mode word that fits it.
+    std::optional<bool> quality;
+    if (w < words.size()) {
+        const QString &q = words[w];
+        if (q.compare(QLatin1String("major"), Qt::CaseInsensitive) == 0 ||
+            q.compare(QLatin1String("maj"), Qt::CaseInsensitive) == 0 || q == QLatin1String("M"))
+            quality = false;
+        else if (q.compare(QLatin1String("minor"), Qt::CaseInsensitive) == 0 ||
+                 q.compare(QLatin1String("min"), Qt::CaseInsensitive) == 0 ||
+                 q == QLatin1String("m"))
+            quality = true;
+        if (quality)
+            w++;
+    }
+    KeyMode mode = KeyMode::Natural;
+    bool minor = quality.value_or(false);
+    if (w < words.size()) {
+        bool modeMinor = false;
+        if (!parseModeName(words[w], &mode, &modeMinor) || (quality && *quality != modeMinor))
+            return std::nullopt;
+        minor = modeMinor;
+        w++;
+    }
+    if (w < words.size())
         return std::nullopt;
     const std::vector<SongKey> keys = SongKey::forTonic(tonic.pitchClass(), minor);
     if (keys.empty())
         return std::nullopt;
     // The signature that spells the tonic as typed (F# vs Gb major), else
     // the first (A# major has none: Bb major).
+    SongKey out = keys.front();
     for (const SongKey &key : keys) {
-        if (key.tonicName() == tonic.name())
-            return key;
+        if (key.tonicName() == tonic.name()) {
+            out = key;
+            break;
+        }
     }
-    return keys.front();
+    out.mode = mode;
+    return out;
 }
+
+namespace {
+
+// A key spec's optional "mode" field (edit.setKey, the music key argument)
+// applied to key: absent or null keeps it; a mode name of the key's quality
+// sets it. False (with *error) for anything else.
+bool applyModeField(const QVariantMap &spec, SongKey *key, QString *error)
+{
+    const auto it = spec.constFind(QStringLiteral("mode"));
+    if (it == spec.constEnd() || !it->isValid() || it->isNull())
+        return true;
+    KeyMode mode;
+    bool minor = false;
+    if (it->typeId() != QMetaType::QString || !parseModeName(it->toString(), &mode, &minor)) {
+        *error = QStringLiteral("mode must be one of \"ionian\", \"lydian\", \"mixolydian\", "
+                                "\"aeolian\", \"dorian\", \"phrygian\", \"locrian\"");
+        return false;
+    }
+    if (minor != key->minor) {
+        *error = QStringLiteral("mode \"%1\" is not a mode of a %2 key")
+                     .arg(it->toString(),
+                          key->minor ? QStringLiteral("minor") : QStringLiteral("major"));
+        return false;
+    }
+    key->mode = mode;
+    return true;
+}
+
+} // namespace
 
 // ---- ApiObject ----
 
@@ -3259,7 +3326,7 @@ bool EditApi::setKey(double tick, const QVariantMap &spec)
         key = parseKeyName(spec.value(QStringLiteral("name")).toString());
         if (!key)
             throwError(QStringLiteral("edit.setKey: \"%1\" is not a key name (\"A minor\", "
-                                      "\"Bb major\")")
+                                      "\"Bb major\", \"F lydian\")")
                            .arg(spec.value(QStringLiteral("name")).toString()));
     } else {
         bool ok = false;
@@ -3269,6 +3336,11 @@ bool EditApi::setKey(double tick, const QVariantMap &spec)
                                       "negative), or give a name"));
         else
             key = SongKey{int(sharps), spec.value(QStringLiteral("minor")).toBool()};
+    }
+    QString modeError;
+    if (key && !applyModeField(spec, &*key, &modeError)) {
+        throwError(QStringLiteral("edit.setKey: ") + modeError);
+        key.reset();
     }
     const uint64_t at = clampTick(tick);
     if (key) {
@@ -3785,17 +3857,21 @@ bool MusicApi::keyArg(const QVariant &value, const char *api, std::optional<Song
     const QVariantMap spec = value.toMap();
     if (spec.contains(QStringLiteral("name")) && !spec.contains(QStringLiteral("sharps"))) {
         *out = parseKeyName(spec.value(QStringLiteral("name")).toString());
-        if (*out)
-            return true;
     } else {
         bool ok = false;
         const double sharps = spec.value(QStringLiteral("sharps")).toDouble(&ok);
-        if (ok && sharps == std::floor(sharps) && sharps >= -7 && sharps <= 7) {
+        if (ok && sharps == std::floor(sharps) && sharps >= -7 && sharps <= 7)
             *out = SongKey{int(sharps), spec.value(QStringLiteral("minor")).toBool()};
-            return true;
-        }
     }
-    throwError(QStringLiteral("%1: a key is {sharps: -7..7, minor} or {name: \"A minor\"}")
+    if (*out) {
+        QString modeError;
+        if (applyModeField(spec, &**out, &modeError))
+            return true;
+        out->reset();
+        throwError(QStringLiteral("%1: %2").arg(QLatin1String(api), modeError));
+        return false;
+    }
+    throwError(QStringLiteral("%1: a key is {sharps: -7..7, minor, mode} or {name: \"A minor\"}")
                    .arg(QLatin1String(api)));
     return false;
 }

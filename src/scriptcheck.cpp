@@ -1046,6 +1046,14 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
             "markers: a boolean key was not refused");
     refused(QStringLiteral("porydaw.edit.setKey(porydaw.song.markerTickLimit + 1, 'C major')"),
             "lengthen the built song", "markers: a key past the song end was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, 'D major dorian')"), "not a key name",
+            "modes: a mode of the other quality in a name was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, {sharps: 0, minor: false, mode: 'phrygian'})"),
+            "not a mode of a major key", "modes: a key object's mismatched mode was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, {sharps: 0, mode: 'bogus'})"),
+            "mode must be one of", "modes: an unknown mode was not refused");
+    refused(QStringLiteral("porydaw.edit.setKey(0, {sharps: 0, mode: 3})"),
+            "a key's mode must be a string", "modes: a non-string mode was not refused");
 
     // Argument types: text must be a string, minor a boolean.
     refused(QStringLiteral("porydaw.edit.setMarker(100)"), "expected the marker's text",
@@ -1123,6 +1131,29 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
     undo.undo();
     check(doc.smf().write() == markedBytes, "markers: undoing the edits did not restore the SMF");
 
+    // Modes (A minor at 0, D major from 384): a new key that differs from
+    // the one in force only in its mode is a change, the same mode is not;
+    // a key object carries its mode back in; key objects show the mode.
+    check(yes(QStringLiteral(
+              "var r = porydaw.edit.transaction('Modes', function () {"
+              "  return [porydaw.edit.setKey(200, 'A aeolian'),"
+              "    porydaw.edit.setKey(200, {sharps: 0, minor: true, mode: 'dorian'}),"
+              "    porydaw.edit.setKey(384, 'D mixolydian'),"
+              "    porydaw.edit.setKey(384, 'D major mixolydian'),"
+              "    porydaw.edit.setKey(500, porydaw.song.keyAt(384)),"
+              "    porydaw.edit.setKey(500, 2, false)].join(); });"
+              "var K2 = porydaw.song.keys();"
+              "r === 'false,true,true,false,false,true' && K2.length === 4 && "
+              "K2[0].mode === 'aeolian' && K2[1].name === 'A Dorian' && K2[1].mode === 'dorian' && "
+              "K2[1].sharps === 0 && K2[1].minor === true && "
+              "K2[2].name === 'D Mixolydian' && K2[2].mode === 'mixolydian' && "
+              "K2[2].scale.join() === '2,4,6,7,9,11,0' && K2[3].name === 'D major' && "
+              "K2[3].mode === 'ionian'")) &&
+              undo.index() == marked + 1,
+          "modes: setKey with a mode did not land as one entry, or key objects lost the mode");
+    undo.undo();
+    check(doc.smf().write() == markedBytes, "modes: undoing the mode edits did not restore");
+
     // A marker on a key change's tick resolves in that key (I at 384 is D).
     check(
         yes(QStringLiteral("porydaw.edit.transaction('On key', function () {"
@@ -1199,8 +1230,42 @@ void runMarkerApiChecks(const Check &check, scripting::ScriptHost &host, SongSes
               "m.parseKey('Gb major').sharps === -6 && m.parseKey('F# major').sharps === 6 && "
               "m.parseKey('Am').name === 'A minor' && m.parseKey('a minor').name === 'A minor' && "
               "m.parseKey('Eb').name === 'Eb major' && m.parseKey('H') === null && "
-              "m.parseKey('C dorian') === null && Array.isArray(m.parseKey('C').scale)")),
+              "m.parseKey('C major dorian') === null && Array.isArray(m.parseKey('C').scale)")),
           "markers: music.parseKey is wrong");
+    check(yes(QStringLiteral(
+              "var m = porydaw.music; var f = m.parseKey('F lydian');"
+              "f.name === 'F Lydian' && f.mode === 'lydian' && f.sharps === -1 && !f.minor && "
+              "f.tonic === 5 && f.scale.join() === '5,7,9,11,0,2,4' && "
+              "m.parseKey('F major lydian').name === 'F Lydian' && "
+              "m.parseKey('F Lydian').mode === 'lydian' && "
+              "m.parseKey('D dorian').name === 'D Dorian' && m.parseKey('D dorian').minor && "
+              "m.parseKey('D dorian').sharps === -1 && "
+              "m.parseKey('D minor dorian').mode === 'dorian' && "
+              "m.parseKey('Dm Dor').name === 'D Dorian' && "
+              "m.parseKey('G mixolydian').scale.join() === '7,9,11,0,2,4,5' && "
+              "m.parseKey('E phrygian').scale.join() === '4,5,7,9,11,0,2' && "
+              "m.parseKey('B locrian').scale.join() === '11,0,2,4,5,7,9' && "
+              "m.parseKey('B locrian').sharps === 2 && "
+              "m.parseKey('C ionian').name === 'C major' && "
+              "m.parseKey('A aeolian').name === 'A minor' && "
+              "m.parseKey('C major ionian').name === 'C major' && "
+              "m.parseKey('C').mode === 'ionian' && m.parseKey('A minor').mode === 'aeolian' && "
+              "m.parseKey('D major dorian') === null && m.parseKey('F minor lydian') === null && "
+              "m.parseKey('C dorian lydian') === null && m.parseKey('C lydian x') === null")),
+          "modes: music.parseKey does not read modes");
+    // Numerals stay relative to the quality's major / natural minor scale.
+    check(
+        yes(QStringLiteral("var m = porydaw.music; m.parseChord('II', 'F lydian').name === 'G' && "
+                           "m.parseChord('G', 'F lydian').numeral === 'II' && "
+                           "m.parseChord('IV', {sharps: -1, mode: 'lydian'}).name === 'Bb' && "
+                           "m.parseChord('IV', m.parseKey('F lydian')).numeral === 'IV' && "
+                           "m.detectChord([62, 65, 69], 'D dorian').numeral === 'i'")),
+        "modes: a mode changed numerals");
+    check(threw(QStringLiteral("porydaw.music.parseChord('C', {sharps: 0, mode: 'dorian'})"),
+                "not a mode of a major key") &&
+              threw(QStringLiteral("porydaw.music.parseChord('C', {sharps: 0, mode: 'bogus'})"),
+                    "mode must be one of"),
+          "modes: a bad mode in a music key argument did not throw");
 
     while (undo.index() > clean)
         undo.undo();
